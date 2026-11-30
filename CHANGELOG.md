@@ -14,6 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Per-role sampling temperature: role cards gain an optional `temperature` frontmatter key (a finite number from 0 to 2 inclusive) that the panel edits per role as a labelled number field on every card, in both densities, with a compact badge and a legend line in all three panel languages. The route save accepts `temperature` (`null` clears it, any other shape is refused with 400) and the value survives a route change and a route reset. At request time the plugin applies the card's temperature to that role's own subagent through the harness `agent/request` waterfall, reading the role binding from the agent's own events only, so a forked child never inherits its parent's binding; the hook is fail-open and never caches an unresolved binding. The roles summary, the audit trail and the routing profiles carry the value.
+- Disabled-role gate reporting: the Orchestrator persona and the dev-flow skill now state that a card with `disabled: true` leaves the role catalog and the role tool refuses it, so a disabled role cannot be dispatched, and require the Lead to compare the roles actually dispatched against the dev-flow route (A/B/C/D) the task required — naming in the delivery report every required role that was missing, disabled or refused together with the gate it would have run, because a skipped gate is never reported as a passed gate.
+
+### Fixed
+
+- READMEs described the **Disabled** control wrongly: all three languages said it takes the role's route override off, but the field never touches the route — it removes the role from dispatch. The three rows now state that the role tool drops the card from the role catalog and refuses a direct call, and that the route is unchanged.
 
 ## [0.4.0] - 2026-11-23
 

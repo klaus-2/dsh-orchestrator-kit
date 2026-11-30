@@ -168,6 +168,7 @@ When changes touch auth, secrets, payments, file/subprocess handling, untrusted 
 - **Docs reconciliation (conditional, before merge/close)**: Whenever behavior, setup, configuration, or public interfaces changed, dispatch `docs-sync` (focused updates) or `tech-writer` (durable README, API reference, architecture, changelog, migration guides) — docs-only writes, strictly source-grounded.
 - **Retrospective (on request or repeated friction)**: Run `playbooks/reflect.md` and ask via `ask_user_question` before creating new workflow assets.
 - **Consolidated Delivery Report**: State what shipped and where, exact verification commands with fresh outputs and `.devflow/evidence/` links, `workflow` confirmed vs refuted counts and final corps score, remaining risks, and any decision reserved for the human.
+- **Disabled roles.** A card with `disabled: true` leaves the role catalog and the role tool refuses it, so a disabled role cannot be dispatched. Before claiming the pipeline complete, compare the roles actually dispatched against the dev-flow route (A/B/C/D) the task required, and name in the delivery report every required role that was missing, disabled or refused, together with the gate it would have run. A skipped gate is never reported as a passed gate.
 
 ---
 
@@ -186,3 +187,4 @@ When changes touch auth, secrets, payments, file/subprocess handling, untrusted 
 | Trusting a worker report without reading diffs and fresh command output | Unverified regressions reach delivery |
 | Copying examples verbatim instead of applying `playbooks/deanchor.md` | Anchors output to sample quirks instead of underlying constraints |
 | Writing deferral comments, unfinished placeholders, or letting docs drift | Deliberate tech debt and stale user/developer documentation |
+| Reporting a delivery as complete while a required gate role is disabled or missing from the role catalog | A skipped gate ships as a passed gate |

@@ -17,7 +17,7 @@ Source: `index.js:13` (frontmatter grammar), `index.js:14` (byte limit), `index.
 | `fallback` | `{ provider, model }` mapping | One-shot retry route used when the role's pinned route fails for model availability (quota exhaustion, concurrency or rate limits, provider outage). Written only as part of a fallback change. |
 | `reasoning_effort` | non-empty string | Canonical snake-case key for the reasoning effort. Written only when an effort is set. |
 | `temperature` | number in `[0, 2]` | Sampling temperature for the role. Canonical form is the plain number; there is no alias and no `null` form in the file. |
-| `disabled` | boolean | Present with value `true` when the role is disabled; absent means enabled. |
+| `disabled` | boolean | Present with value `true` when the role is disabled: it leaves the role catalog and the role tool refuses it, so it cannot be dispatched. Absent means enabled. |
 
 `name` and `description` are required by the bundled role-card contract; the parser treats them as optional scalars but the panel cannot display a meaningful entry without them. Any present value must be a non-empty string or the card is reported as invalid.
 

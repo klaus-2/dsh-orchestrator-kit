@@ -80,7 +80,7 @@ dev-flow 技能同时镜像在 `skills/dev-flow/`，供 Agent Skills 生态使�
 
 | 控件 | 行为 |
 | --- | --- |
-| **Disabled** | 取消该角色的路由覆盖。 |
+| **Disabled** | 将该角色从派发中移除：角色工具会把它从目录中剔除并拒绝直接调用。不会改变路由。 |
 | **Provider** | 从 harness 目录中选择。 |
 | **Model** | 从 harness 目录中选择。 |
 | **Reasoning effort** | 选项按 provider + 模型的组合懒加载。 |

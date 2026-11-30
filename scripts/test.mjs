@@ -3526,6 +3526,34 @@ await test('persona: Craft 20 roles, .devflow/ state, grilling, and zero legacy 
   assert.doesNotMatch(prefix, LEGACY_WORD_RE, 'persona.prefix must not contain legacy role names');
 });
 
+await test('disabled roles: the READMEs, the persona, the dev-flow skill and the docs describe dispatch removal and gate reporting', () => {
+  const readmeRows = {
+    'README.md': '| **Disabled** | Removes the role from dispatch: the role tool drops it from the role catalog and refuses a direct call. It does not change the route. |',
+    'README.pt-BR.md': '| **Disabled** | Remove o papel do despacho: a ferramenta de papéis o tira do catálogo e recusa uma chamada direta. Não altera a rota. |',
+    'README.zh-CN.md': '| **Disabled** | 将该角色从派发中移除：角色工具会把它从目录中剔除并拒绝直接调用。不会改变路由。 |'
+  };
+  for (const [rel, row] of Object.entries(readmeRows)) {
+    assert.ok(readFileSync(path.join(packageDir, rel), 'utf8').includes(row), `${rel} must state that Disabled removes the role from dispatch and leaves the route untouched`);
+  }
+
+  const dispatchRule = 'a disabled role cannot be dispatched';
+  const skippedGateRule = 'A skipped gate is never reported as a passed gate.';
+  const doc = parseDocument(readFileSync(path.join(packageDir, 'cordis.patch.yml'), 'utf8'));
+  const insert = doc.toJS()[0].insert;
+  const prefix = insert[1].config.plugins.find((plugin) => plugin.id === 'persona').config.prefix;
+  assert.ok(prefix.includes(dispatchRule), 'the persona must state that a disabled role cannot be dispatched');
+  assert.ok(prefix.includes(skippedGateRule), 'the persona must forbid reporting a skipped gate as a passed gate');
+  const craftSkillPath = path.join(packageDir, 'craft', 'skills', 'dev-flow', 'SKILL.md');
+  const craftSkill = readFileSync(craftSkillPath, 'utf8');
+  assert.ok(craftSkill.includes(dispatchRule), 'the dev-flow skill must state that a disabled role cannot be dispatched');
+  assert.ok(craftSkill.includes(skippedGateRule), 'the dev-flow skill must forbid reporting a skipped gate as a passed gate');
+  assert.ok(craftSkill.includes('| Reporting a delivery as complete while a required gate role is disabled or missing from the role catalog | A skipped gate ships as a passed gate |'), 'the dev-flow skill must list the skipped-gate anti-pattern');
+  assert.ok(readFileSync(path.join(packageDir, 'skills', 'dev-flow', 'SKILL.md')).equals(readFileSync(craftSkillPath)), 'the two dev-flow SKILL.md copies must be byte-identical');
+
+  assert.ok(readFileSync(path.join(packageDir, 'docs', 'role-card.md'), 'utf8').includes('| `disabled` | boolean | Present with value `true` when the role is disabled: it leaves the role catalog and the role tool refuses it, so it cannot be dispatched. Absent means enabled. |'), 'docs/role-card.md must state the dispatch consequence of the disabled flag');
+  assert.ok(readFileSync(path.join(packageDir, 'docs', 'troubleshooting.md'), 'utf8').includes('| A role is missing from the role catalog, or the role tool answers `agent "X" is disabled` | The card carries `disabled: true`. | Re-enable the role in the panel when the pipeline needs it. A disabled gate role is a skipped gate: the delivery report must name it. |'), 'docs/troubleshooting.md must explain a role missing from the catalog');
+});
+
 await test('client.js registers under the exact package name (web-boot row id)', () => {
   const source = readFileSync(path.join(packageDir, 'client.js'), 'utf8');
   const ids = [...source.matchAll(/__ModuleLoader__\.load\(\{\s*id:\s*'([^']+)'(?:\s*,)?/g)].map((match) => match[1]);

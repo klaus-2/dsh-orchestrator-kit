@@ -80,7 +80,7 @@ A skill dev-flow também é espelhada em `skills/dev-flow/` para o ecossistema A
 
 | Controle | Comportamento |
 | --- | --- |
-| **Disabled** | Remove a sobrescrita de rota do papel. |
+| **Disabled** | Remove o papel do despacho: a ferramenta de papéis o tira do catálogo e recusa uma chamada direta. Não altera a rota. |
 | **Provider** | Seleção do catálogo do harness. |
 | **Model** | Seleção do catálogo do harness. |
 | **Reasoning effort** | Opções carregam de forma lazy por combinação provider + modelo. |

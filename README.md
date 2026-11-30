@@ -80,7 +80,7 @@ The dev-flow skill is also mirrored at `skills/dev-flow/` for the Agent Skills e
 
 | Control | Behavior |
 | --- | --- |
-| **Disabled** | Takes the role's route override off. |
+| **Disabled** | Removes the role from dispatch: the role tool drops it from the role catalog and refuses a direct call. It does not change the route. |
 | **Provider** | Select from the harness catalog. |
 | **Model** | Select from the harness catalog. |
 | **Reasoning effort** | Options load lazily per provider + model combination. |
