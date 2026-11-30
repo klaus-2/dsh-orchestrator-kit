@@ -11,6 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-30
+
 ### Added
 
 - Per-role sampling temperature: role cards gain an optional `temperature` frontmatter key (a finite number from 0 to 2 inclusive) that the panel edits per role as a labelled number field on every card, in both densities, with a compact badge and a legend line in all three panel languages. The route save accepts `temperature` (`null` clears it, any other shape is refused with 400) and the value survives a route change and a route reset. At request time the plugin applies the card's temperature to that role's own subagent through the harness `agent/request` waterfall, reading the role binding from the agent's own events only, so a forked child never inherits its parent's binding; the hook is fail-open and never caches an unresolved binding. The roles summary, the audit trail and the routing profiles carry the value.
@@ -121,7 +123,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - CI workflow and trusted-publishing release workflow.
 - Animated showcase (`docs/showcase.svg`).
 
-[Unreleased]: https://github.com/klaus-2/dsh-orchestrator-kit/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/klaus-2/dsh-orchestrator-kit/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/klaus-2/dsh-orchestrator-kit/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/klaus-2/dsh-orchestrator-kit/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/klaus-2/dsh-orchestrator-kit/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/klaus-2/dsh-orchestrator-kit/compare/v0.1.0...v0.2.0
