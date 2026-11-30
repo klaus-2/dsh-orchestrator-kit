@@ -16,7 +16,7 @@ const FRONTMATTER_MAX_BYTES = 65536;
 const FRONTMATTER_MAX_PATH = 24;
 const MAX_ROUTE_BODY_BYTES = 65536;
 const CARD_READ_CONCURRENCY = 8;
-const ROUTE_BODY_FIELDS = new Set(['id', 'provider', 'model', 'disabled', 'reasoningEffort', 'expectedMtimeMs', 'fallback']);
+const ROUTE_BODY_FIELDS = new Set(['id', 'provider', 'model', 'disabled', 'reasoningEffort', 'temperature', 'expectedMtimeMs', 'fallback']);
 const SETTINGS_FILE_NAME = '.orchestrator-settings.json';
 const SETTINGS_BODY_FIELDS = new Set(['teamModeDefault']);
 const SETTINGS_BODY_BYTES = 4096;
@@ -58,6 +58,210 @@ function readOnlyMode() {
 
 function isEntryName(value) {
   return typeof value === 'string' && ENTRY_PATH.test(value);
+}
+
+const ROLE_BINDING_KIND = 'agent-role-child-binding';
+const UNKEYED_AGENT = '\u0000unkeyed';
+/** Upper bound on the one file read the runtime hook performs per role, per card change. */
+const ROLE_CARD_MAX_READ_BYTES = 4 * 1024 * 1024;
+
+function roleBindingOf(message) {
+  if (message === null || typeof message !== 'object') return null;
+  const source = message.source;
+  if (source === null || typeof source !== 'object') return null;
+  if (source.kind !== ROLE_BINDING_KIND) return null;
+  const binding = source.binding;
+  if (binding === null || typeof binding !== 'object') return null;
+  return isEntryName(binding.roleId) ? binding.roleId : null;
+}
+
+function ownEventWindow(observation) {
+  if (observation === null || typeof observation !== 'object') return { ok: false };
+  const events = observation.events;
+  if (!Array.isArray(events)) return { ok: false };
+  const count = observation.inheritedEventCount;
+  if (count === undefined) return { ok: true, events: events.slice(0) };
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || count > events.length) return { ok: false };
+  return { ok: true, events: events.slice(count) };
+}
+
+function distinctRoleIds(messages) {
+  const ids = [];
+  const seen = new Set();
+  for (const message of messages) {
+    const roleId = roleBindingOf(message);
+    if (roleId === null || seen.has(roleId)) continue;
+    seen.add(roleId);
+    ids.push(roleId);
+  }
+  return ids;
+}
+
+function roleMessagesOfEvents(events) {
+  if (!Array.isArray(events)) return [];
+  const messages = [];
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue;
+    if (event.type === 'user/message') {
+      messages.push(event.data);
+      continue;
+    }
+    if (event.type === 'agent/inbox/spliced') {
+      const inserted = event.data?.inserted;
+      if (Array.isArray(inserted)) messages.push(...inserted);
+    }
+  }
+  return messages;
+}
+
+function roleIdsFromEvents(events) {
+  return distinctRoleIds(roleMessagesOfEvents(events));
+}
+
+function roleIdsFromInbox(agent) {
+  const inbox = agent?.inbox;
+  if (inbox === null || typeof inbox !== 'object') return [];
+  const messages = [];
+  if (Array.isArray(inbox.nextTurn)) messages.push(...inbox.nextTurn);
+  if (Array.isArray(inbox.nextStep)) messages.push(...inbox.nextStep);
+  return distinctRoleIds(messages);
+}
+
+function omitTemperature(config) {
+  const { temperature: _temperature, ...rest } = config;
+  return rest;
+}
+
+function createRoleTemperatureHook({ cardsDir, getService }) {
+  const agentRoles = new Map();
+  const roleTemperature = new Map();
+  const warnedAgents = new Set();
+  const warnedRoles = new Set();
+
+  const warnAgent = (id, error) => {
+    const key = typeof id === 'string' && id !== '' ? id : UNKEYED_AGENT;
+    if (warnedAgents.has(key)) return;
+    warnedAgents.add(key);
+    console.warn(redactText(`${name}: applying the role temperature failed:`), safeErrorText(error));
+  };
+
+  const warnRole = (roleId, error) => {
+    if (warnedRoles.has(roleId)) return;
+    warnedRoles.add(roleId);
+    console.warn(redactText(`${name}: applying the role temperature failed:`), safeErrorText(error));
+  };
+
+  const temperatureOfRole = async (roleId) => {
+    const file = cardPathOf(cardsDir(), roleId);
+    let info;
+    try {
+      // The hook is the only card reader on a per-request path, so it applies the same containment
+      // the write route and the roles list already enforce: no symlink at the leaf, no non-file
+      // entry (a FIFO would block the request forever), and no read past the read bound below.
+      info = await lstatNoSymlink(file);
+      if (!info.isFile()) throw new Error('role card is not a regular file');
+    } catch (error) {
+      warnRole(roleId, error);
+      return null;
+    }
+    const cached = roleTemperature.get(roleId);
+    if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.temperature;
+    if (info.size > ROLE_CARD_MAX_READ_BYTES) {
+      // Bound the only read on a per-request path: a legitimate role card is a few kilobytes, so a
+      // card this large is either corrupt or a file the agents directory should not point at.
+      warnRole(roleId, new Error(`role card exceeds the ${ROLE_CARD_MAX_READ_BYTES}-byte read limit`));
+      roleTemperature.set(roleId, { mtimeMs: info.mtimeMs, size: info.size, temperature: null });
+      return null;
+    }
+    try {
+      // A symlinked parent segment escapes the agents directory without the leaf itself being a link.
+      await assertContainedRealCardPath(cardsDir(), file);
+      const text = await readFile(file, 'utf8');
+      const card = parseRoleCard(text, `${roleId}.md`);
+      const temperature = card.temperature ?? null;
+      roleTemperature.set(roleId, { mtimeMs: info.mtimeMs, size: info.size, temperature });
+      return temperature;
+    } catch (error) {
+      warnRole(roleId, error);
+      roleTemperature.set(roleId, { mtimeMs: info.mtimeMs, size: info.size, temperature: null });
+      return null;
+    }
+  };
+
+  const resolveRoleId = async (agent, signal) => {
+    const inboxIds = roleIdsFromInbox(agent);
+    const sessionQuery = getService('sessionQuery');
+    if (sessionQuery === null || typeof sessionQuery !== 'object' || typeof sessionQuery.observeSession !== 'function') {
+      return inboxIds.length === 1 ? { kind: 'role', roleId: inboxIds[0] } : { kind: 'unresolved', warn: false };
+    }
+    let observation;
+    try {
+      observation = await sessionQuery.observeSession(agent.session?.id ?? agent.id, { projectionMode: 'none', ...(signal === undefined ? {} : { signal }) });
+    } catch (error) {
+      return { kind: 'unresolved', warn: true, error };
+    }
+    try {
+      const window = ownEventWindow(observation);
+      if (!window.ok) return { kind: 'unresolved', warn: false };
+      const ownIds = roleIdsFromEvents(window.events);
+      if (ownIds.length === 1) return { kind: 'role', roleId: ownIds[0] };
+      if (ownIds.length > 1) return { kind: 'none', warn: true };
+      if (inboxIds.length === 1) return { kind: 'role', roleId: inboxIds[0] };
+      if (window.events.length === 0 && inboxIds.length === 0) return { kind: 'unresolved', warn: false };
+      return { kind: 'none', warn: false };
+    } finally {
+      try { observation[Symbol.dispose]?.(); } catch { /* disposal is best-effort; a rejecting disposer must not mask the result */ }
+    }
+  };
+
+  const onAgentCreated = async ({ agent } = {}) => {
+    try {
+      const id = agent?.id;
+      if (typeof id !== 'string' || id === '') return;
+      if (agentRoles.has(id)) return;
+      const origin = agent?.session?.header?.origin;
+      agentRoles.set(id, origin === 'subagent' ? { state: 'unresolved' } : { state: 'none' });
+    } catch {
+      // Classification is best-effort by design: an unclassified agent resolves lazily on its first
+      // request, and warning here would spend the per-agent warn budget on a harmless condition.
+    }
+  };
+
+  const onAgentDisposed = ({ agent } = {}) => {
+    const id = agent?.id;
+    if (typeof id === 'string' && id !== '') {
+      agentRoles.delete(id);
+      warnedAgents.delete(id);
+    }
+    // The per-role temperature entries are keyed by role and shared across agents, and the map is
+    // bounded by the number of role cards, so they are deliberately never pruned here.
+  };
+
+  const onAgentRequest = async ({ agent, signal } = {}, next) => {
+    const config = await next();
+    let id;
+    try {
+      id = agent?.id;
+      if (typeof id !== 'string' || id === '') return config;
+      let entry = agentRoles.get(id) ?? { state: 'unresolved' };
+      if (entry.state === 'unresolved') {
+        const outcome = await resolveRoleId(agent, signal);
+        if (outcome.warn === true) warnAgent(id, outcome.error ?? new Error('several distinct role bindings'));
+        if (outcome.kind === 'unresolved') return config;
+        entry = outcome.kind === 'role' ? { state: 'role', roleId: outcome.roleId } : { state: 'none' };
+        agentRoles.set(id, entry);
+      }
+      if (entry.state === 'none') return config;
+      const value = await temperatureOfRole(entry.roleId);
+      if (value === null) return Object.hasOwn(config, 'temperature') ? omitTemperature(config) : config;
+      return { ...config, temperature: value };
+    } catch (error) {
+      warnAgent(id, error);
+      return config;
+    }
+  };
+
+  return { onAgentCreated, onAgentDisposed, onAgentRequest };
 }
 
 function cardPathOf(cardsDir, id) {
@@ -266,6 +470,15 @@ function optionalScalar(meta, key, basename) {
   return value.trim();
 }
 
+function optionalTemperature(meta, basename) {
+  const value = meta.temperature;
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 2) {
+    throw new Error(`${basename}: frontmatter temperature must be a finite number from 0 to 2`);
+  }
+  return value;
+}
+
 const SECRET_ASSIGN_PREFIX = String.raw`\b((?:api[-_]?key|apikey|access[-_]?token|auth[-_]?token|refresh[-_]?token|token|secret|password|passwd|client[-_]?secret)["']?\s*[:=]\s*`;
 
 const AUTH_PREFIX = String.raw`\b(authorization["']?\s*[:=]\s*)(?:bearer\s+|basic\s+)?`;
@@ -353,12 +566,14 @@ function parseRoleCard(text, basename = 'role card', options = {}) {
   const reasoningEffort = effort ?? camelEffort;
   if (model === 'inherit' && provider !== undefined) throw new Error(`${basename}: model inherit cannot specify a provider`);
   const fallback = parseFallbackRoute(meta, basename);
+  const temperature = optionalTemperature(meta, basename);
   return {
     ...(cardName === undefined ? {} : { name: cardName }),
     ...(description === undefined ? {} : { description }),
     ...(provider === undefined ? {} : { provider }),
     ...(model === undefined ? {} : { model }),
     ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+    ...(temperature === undefined ? {} : { temperature }),
     ...(fallback === undefined ? {} : { fallback }),
     disabled: meta.disabled === true
   };
@@ -376,6 +591,7 @@ function summarizeMeta(meta) {
     provider: text(meta?.provider),
     model: model === 'inherit' ? null : model,
     reasoningEffort: text(meta?.reasoning_effort) ?? text(meta?.reasoningEffort),
+    temperature: typeof meta?.temperature === 'number' && Number.isFinite(meta.temperature) ? meta.temperature : null,
     fallback,
     disabled: meta?.disabled === true
   };
@@ -414,6 +630,10 @@ function applyCardSettings(text, patch) {
   if (patch.reasoningEffort !== undefined && patch.reasoningEffort !== null && (typeof patch.reasoningEffort !== 'string' || patch.reasoningEffort.trim() === '')) {
     throw new Error('reasoningEffort must be null or a non-empty string');
   }
+  if (patch.temperature !== undefined && patch.temperature !== null
+    && (typeof patch.temperature !== 'number' || !Number.isFinite(patch.temperature) || patch.temperature < 0 || patch.temperature > 2)) {
+    throw new Error('temperature must be null or a finite number from 0 to 2');
+  }
   if (patch.route === null && patch.reasoningEffort !== undefined && patch.reasoningEffort !== null) {
     throw new Error('cannot set reasoningEffort when resetting route to inherit');
   }
@@ -437,6 +657,13 @@ function applyCardSettings(text, patch) {
       doc.delete('reasoning_effort');
       doc.delete('reasoningEffort');
     }
+  }
+
+  // temperature is a sampling knob, not a route key: it survives route resets and route changes.
+  if (patch.temperature === null) {
+    doc.delete('temperature');
+  } else if (patch.temperature !== undefined) {
+    doc.set('temperature', patch.temperature);
   }
 
   if (patch.fallback === null) {
@@ -645,6 +872,7 @@ function toRoleSummary(id, card, mtimeMs) {
     provider: card.provider ?? null,
     model: card.model ?? null,
     reasoningEffort: card.reasoningEffort ?? null,
+    temperature: card.temperature ?? null,
     fallbackProvider: card.fallback?.provider ?? null,
     fallbackModel: card.fallback?.model ?? null,
     disabled: card.disabled,
@@ -1073,7 +1301,7 @@ async function apply(ctx, config = {}) {
       if (unknown !== undefined) return json({ ok: false, error: `the request contains an unknown field: ${redactText(String(unknown))}` }, 400);
       if (!isEntryName(body.id)) return json({ ok: false, error: 'the role id is not a valid entry name' }, 400);
 
-      const { id, provider, model, disabled, reasoningEffort, expectedMtimeMs, fallback } = body;
+      const { id, provider, model, disabled, reasoningEffort, temperature, expectedMtimeMs, fallback } = body;
       const hasProvider = provider !== undefined;
       const hasModel = model !== undefined;
       if (hasProvider !== hasModel) {
@@ -1100,6 +1328,11 @@ async function apply(ctx, config = {}) {
         return json({ ok: false, error: 'reasoningEffort must be null or a non-empty string' }, 400);
       }
 
+      const hasTemperature = temperature !== undefined;
+      if (hasTemperature && temperature !== null && (typeof temperature !== 'number' || !Number.isFinite(temperature) || temperature < 0 || temperature > 2)) {
+        return json({ ok: false, error: 'temperature must be null or a finite number from 0 to 2' }, 400);
+      }
+
       const hasFallback = fallback !== undefined;
       if (hasFallback && fallback !== null) {
         if (typeof fallback !== 'object' || Array.isArray(fallback)) {
@@ -1118,8 +1351,8 @@ async function apply(ctx, config = {}) {
         return json({ ok: false, error: 'expectedMtimeMs must be a finite number >= 0' }, 400);
       }
 
-      if (!hasRoute && !hasDisabled && !hasReasoningEffort && !hasFallback) {
-        return json({ ok: false, error: 'at least one field (provider/model, disabled, reasoningEffort, or fallback) must be provided' }, 400);
+      if (!hasRoute && !hasDisabled && !hasReasoningEffort && !hasTemperature && !hasFallback) {
+        return json({ ok: false, error: 'at least one field (provider/model, disabled, reasoningEffort, temperature, or fallback) must be provided' }, 400);
       }
 
       if (resetRoute && hasReasoningEffort && reasoningEffort !== null) {
@@ -1218,7 +1451,8 @@ async function apply(ctx, config = {}) {
         ...(hasRoute ? { route: resetRoute ? null : { provider: effectiveProvider, model: effectiveModel } } : {}),
         ...(hasFallback ? { fallback: fallback === null ? null : { provider: fallback.provider.trim(), model: fallback.model.trim() } } : {}),
         ...(hasDisabled ? { disabled } : {}),
-        ...(hasReasoningEffort ? { reasoningEffort: reasoningEffort === null ? null : reasoningEffort.trim() } : {})
+        ...(hasReasoningEffort ? { reasoningEffort: reasoningEffort === null ? null : reasoningEffort.trim() } : {}),
+        ...(hasTemperature ? { temperature } : {})
       };
 
       let next;
@@ -1290,7 +1524,7 @@ async function apply(ctx, config = {}) {
                 at: new Date().toISOString(),
                 id,
                 previous: summarizeMeta(existingMeta),
-                next: { provider: nextCard.provider ?? null, model: nextCard.model ?? null, reasoningEffort: nextCard.reasoningEffort ?? null, fallback: nextCard.fallback ?? null, disabled: nextCard.disabled === true },
+                next: { provider: nextCard.provider ?? null, model: nextCard.model ?? null, reasoningEffort: nextCard.reasoningEffort ?? null, temperature: nextCard.temperature ?? null, fallback: nextCard.fallback ?? null, disabled: nextCard.disabled === true },
                 origin: 'panel'
               })}\n`, 'utf8');
             } catch (error) {
@@ -1355,6 +1589,15 @@ async function apply(ctx, config = {}) {
         console.warn(redactText(`${name}: applying the default Agent Teams mode failed:`), safeErrorText(error));
       }
     });
+
+    const hook = createRoleTemperatureHook({ cardsDir, getService });
+    ctx.on('agent/created', hook.onAgentCreated);
+    ctx.on('agent/disposed', hook.onAgentDisposed);
+    // `agent/request` is deprecated for new listeners in DSH 0.2.2-rc.5, but "other per-request
+    // control overrides have no replacement API" (dsh-agent/src/runtime-types.ts:363-366): the
+    // role temperature has no other runtime path. The hook fails open and stays pinned to the
+    // tested DSH version (plan §7 R1).
+    ctx.on('agent/request', hook.onAgentRequest);
   }
 
   if (config?.autoInstallCraft !== false) {

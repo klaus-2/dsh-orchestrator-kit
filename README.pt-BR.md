@@ -84,9 +84,12 @@ A skill dev-flow também é espelhada em `skills/dev-flow/` para o ecossistema A
 | **Provider** | Seleção do catálogo do harness. |
 | **Model** | Seleção do catálogo do harness. |
 | **Reasoning effort** | Opções carregam de forma lazy por combinação provider + modelo. |
+| **Temperatura** | Temperatura de amostragem de 0 a 2; vazio mantém o padrão do provedor. |
 | **Rota de fallback** | Rota de retry única quando o modelo do papel esgota quota, sofre rate limits ou fica indisponível; vazio repete no default da sessão. |
 | **Save** | Valida fail-closed e escreve atomicamente. |
 | **Reset — Padrão do chat (herdar)** | Devolve o papel para `model: inherit`. |
+
+A temperatura é um ajuste de amostragem, não uma chave de rota: ela vale nas requisições do próprio papel, tanto quando o papel está fixado em uma rota quanto quando ainda herda o padrão do chat, e sobrevive a uma mudança ou a um reset de rota. Ela é aplicada quando o harness monta a requisição do subagente do papel, então entra em vigor no próximo despacho desse papel.
 
 O painel organiza os papéis em uma grade responsiva de cartões. Um filtro segmentado no topo alterna entre All roles, as três fases Craft e Other (as setas do teclado navegam entre as abas), e cada aba mostra sua distribuição roteado / herdado / desativado ao lado da contagem da aba. Uma linha de controles de visualização abaixo da legenda adiciona uma caixa de busca (corresponde a nomes ou descrições de papéis), um filtro de status (Todos os status, Roteado, Herdado do chat, Desativado), um select de ordenação (por nome, roteados primeiro, herdados primeiro — aplicada dentro de cada seção) e um select de densidade (cartões ou lista compacta de linhas) — tudo compõe com as abas de fase. Uma legenda recolhível explica o que cada controle faz, cada cartão traz um selo de status (Routed, Inherits chat ou Disabled) e o cabeçalho resume as contagens salvas. Papéis que herdam mostram a rota padrão do chat no cartão quando o catálogo do harness expõe um padrão do chat, e os cartões no modo padrão reservam seu espaço de layout (`content-visibility`) para a rolagem continuar suave.
 

@@ -34,6 +34,7 @@ Lists installed role cards. No query parameters and no request body.
       "provider": null,
       "model": "inherit",
       "reasoningEffort": null,
+      "temperature": null,
       "fallbackProvider": null,
       "fallbackModel": null,
       "disabled": false,
@@ -53,6 +54,7 @@ Lists installed role cards. No query parameters and no request body.
 | `roles[].provider` | Pinned provider, or `null`. |
 | `roles[].model` | Pinned model, or the literal `inherit`. |
 | `roles[].reasoningEffort` | Configured effort, or `null`. |
+| `roles[].temperature` | Configured sampling temperature, or `null` when the card declares none. |
 | `roles[].fallbackProvider` | Fallback-route provider, or `null`. |
 | `roles[].fallbackModel` | Fallback-route model, or `null`. |
 | `roles[].disabled` | `true` only when the card sets `disabled: true`. |
@@ -62,7 +64,7 @@ Lists installed role cards. No query parameters and no request body.
 
 If the roles directory does not exist, the route still returns 200 with empty `roles` and `invalid` arrays. If it exists but cannot be read, the route returns 500 with `ok: false` and an error. Unreadable or unparsable individual cards go into `invalid[]` rather than failing the request.
 
-Source: `index.js:603-655` (handler), `index.js:464-475` (role summary shape), `index.js:613` and `index.js:653` (envelope), `client.js:1130-1142` (client consumption).
+Source: `index.js:603-655` (handler), `index.js:464-475` (role summary shape), `index.js:613` and `index.js:653` (envelope), `client.js:1130-1142` (client consumption), `index.js:850-866` (role summary carrying `temperature`), `index.js:458-465` (card temperature validation).
 
 ## GET catalog
 
@@ -136,7 +138,7 @@ Source: `index.js:675-705` (handler and statuses), `index.js:347-401` (effort no
 
 Validates and atomically saves routing settings for one role. This is the only write route.
 
-Request body — at least one of `provider`/`model`, `disabled`, `reasoningEffort` or `fallback` must be present:
+Request body — at least one of `provider`/`model`, `disabled`, `reasoningEffort`, `temperature` or `fallback` must be present:
 
 | Field | Required | Type | Meaning |
 | --- | --- | --- | --- |
@@ -145,22 +147,25 @@ Request body — at least one of `provider`/`model`, `disabled`, `reasoningEffor
 | `model` | no | string or `null` | New model; `inherit` as a literal is rejected here. |
 | `fallback` | no | `{ provider, model }` or `null` | One-shot retry route for model-availability failures. `null` clears it; resetting the route never touches it. |
 | `reasoningEffort` | no | string or `null` | Effort id; `null` clears it. Cannot be set while resetting the route. |
+| `temperature` | no | number or `null` | Sampling temperature from 0 to 2 inclusive; `null` clears it. It survives a route reset and a route change. |
 | `disabled` | no | boolean | `true` disables the role; `false` removes the flag. |
 | `expectedMtimeMs` | no | finite number >= 0 | Stale-draft guard from the roles response. |
 
 ```json
-{ "id": "arch-advisor", "provider": "example-hub", "model": "flash-a", "fallback": { "provider": "example-cloud", "model": "reasoner-b" }, "reasoningEffort": null, "disabled": false, "expectedMtimeMs": 123 }
+{ "id": "arch-advisor", "provider": "example-hub", "model": "flash-a", "fallback": { "provider": "example-cloud", "model": "reasoner-b" }, "reasoningEffort": null, "temperature": null, "disabled": false, "expectedMtimeMs": 123 }
 ```
 
 Success responses:
 
 ```json
-{ "ok": true, "role": { "id": "arch-advisor", "name": "arch-advisor", "description": null, "provider": "example-hub", "model": "flash-a", "reasoningEffort": null, "fallbackProvider": "example-cloud", "fallbackModel": "reasoner-b", "disabled": false, "mtimeMs": 124 } }
+{ "ok": true, "role": { "id": "arch-advisor", "name": "arch-advisor", "description": null, "provider": "example-hub", "model": "flash-a", "reasoningEffort": null, "temperature": null, "fallbackProvider": "example-cloud", "fallbackModel": "reasoner-b", "disabled": false, "mtimeMs": 124 } }
 ```
 
 ```json
-{ "ok": true, "unchanged": true, "role": { "id": "arch-advisor", "name": "arch-advisor", "description": null, "provider": "example-hub", "model": "flash-a", "reasoningEffort": null, "fallbackProvider": "example-cloud", "fallbackModel": "reasoner-b", "disabled": false, "mtimeMs": 123 } }
+{ "ok": true, "unchanged": true, "role": { "id": "arch-advisor", "name": "arch-advisor", "description": null, "provider": "example-hub", "model": "flash-a", "reasoningEffort": null, "temperature": null, "fallbackProvider": "example-cloud", "fallbackModel": "reasoner-b", "disabled": false, "mtimeMs": 123 } }
 ```
+
+A `temperature` value must be `null` or a finite number from 0 to 2 inclusive; every other shape is refused with 400 and the card is left byte-identical. A temperature-only save never consults the model catalog or the model resolver.
 
 | Status | Condition |
 | --- | --- |
@@ -169,13 +174,13 @@ Success responses:
 | 404 | No card with the given id. |
 | 409 | Stale `expectedMtimeMs`, provider or model (route or fallback) absent from the live catalog, unknown route for effort validation, or unsupported effort. |
 | 413 | Body exceeds 65536 bytes, by declared length or measured byte length. |
-| 400 | Invalid JSON, non-object body, unknown field, invalid id, mismatched route pair, half-written fallback, `fallback.model: inherit`, invalid flag types, or a strict-mode frontmatter violation. |
+| 400 | Invalid JSON, non-object body, unknown field, invalid id, mismatched route pair, half-written fallback, `fallback.model: inherit`, invalid flag types, a `temperature` outside 0 to 2 or of another type, or a strict-mode frontmatter violation. |
 | 503 | Model catalog unavailable, model resolver unavailable, or lock timeout with `code: "lock-timeout"`. |
 | 500 | Card unreadable, path validation failure, write or read-back failure, or post-write validation failure. |
 
 **Read-only rule.** Read-only mode is checked first in this handler and returns 403 before the body is parsed. No other route returns that 403; the roles response instead reports the same state as `readOnly: true`, and the panel uses that field to present the controls as read-only. Read-only mode is enabled by `DSH_ORCHESTRATOR_READONLY` set to `1` or `true`.
 
-Source: `index.js:19` (allowed body fields), `index.js:844-905` (validation), `index.js:907-941` (path, read, strict parse), `index.js:948-984` (catalog, effort, patch), `index.js:988-1095` (write path and responses), `index.js:43-47` and `index.js:848-850` (read-only), `client.js:870-879` and `client.js:1358-1360` (client handling).
+Source: `index.js:19` (allowed body fields), `index.js:844-905` (validation), `index.js:907-941` (path, read, strict parse), `index.js:948-984` (catalog, effort, patch), `index.js:988-1095` (write path and responses), `index.js:43-47` and `index.js:848-850` (read-only), `client.js:870-879` and `client.js:1358-1360` (client handling), `index.js:1316-1319` (temperature validation), `index.js:1339-1341` (at-least-one-field check), `index.js:1440` (temperature in the patch).
 
 ## GET events
 
@@ -188,8 +193,8 @@ Reads the audit trail. No query parameters.
     {
       "at": "2026-01-01T00:00:00.000Z",
       "id": "arch-advisor",
-      "previous": { "provider": null, "model": "inherit", "reasoningEffort": null, "fallback": null, "disabled": false },
-      "next": { "provider": "example-hub", "model": "flash-a", "reasoningEffort": null, "fallback": { "provider": "example-cloud", "model": "reasoner-b" }, "disabled": false },
+      "previous": { "provider": null, "model": "inherit", "reasoningEffort": null, "temperature": null, "fallback": null, "disabled": false },
+      "next": { "provider": "example-hub", "model": "flash-a", "reasoningEffort": null, "temperature": 0.3, "fallback": { "provider": "example-cloud", "model": "reasoner-b" }, "disabled": false },
       "origin": "panel"
     }
   ],
@@ -206,9 +211,11 @@ Reads the audit trail. No query parameters.
 | `events[].origin` | Origin string, `panel` for panel writes, or `null`. |
 | `skipped` | Number of malformed or non-object lines encountered. |
 
+Both summaries carry the same keys: `provider`, `model`, `reasoningEffort`, `temperature`, `fallback` and `disabled`. A role without a temperature reports `temperature: null` in both summaries.
+
 At most the last 50 non-empty lines are parsed. If the audit file does not exist, the route returns 200 with `events: []` and `skipped: 0`. If it exists but cannot be read, the route returns 500.
 
-Source: `index.js:707-740` (handler), `index.js:591` (audit file path), `index.js:713` and `index.js:722-737` (cap and projection), `client.js:1605-1619` (client consumption).
+Source: `index.js:707-740` (handler), `index.js:591` (audit file path), `index.js:713` and `index.js:722-737` (cap and projection), `client.js:1605-1619` (client consumption), `index.js:1508-1514` (audit record with `temperature`).
 
 ## Settings
 

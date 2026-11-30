@@ -84,9 +84,12 @@ The dev-flow skill is also mirrored at `skills/dev-flow/` for the Agent Skills e
 | **Provider** | Select from the harness catalog. |
 | **Model** | Select from the harness catalog. |
 | **Reasoning effort** | Options load lazily per provider + model combination. |
+| **Temperature** | Sampling temperature from 0 to 2; empty keeps the provider default. |
 | **Fallback route** | One-shot retry route when the role's model hits quota, rate limits or an outage; empty retries on the session default. |
 | **Save** | Validates fail-closed, then writes atomically. |
 | **Reset — Chat default (inherit)** | Returns the role to `model: inherit`. |
+
+The temperature is a sampling knob, not a route key: it applies to the role's own requests whether that role is pinned to a route or still inherits the chat default, and it survives a route change or a route reset. It is applied when the harness builds the request for the role's subagent, so it takes effect on the next dispatch of that role.
 
 The panel lays the roles out as a responsive card grid. A segmented filter at the top switches between All roles, the three Craft phases and Other (arrow keys move between tabs), and each tab shows its routed / inherit / disabled breakdown beside the tab count. A row of view controls below the legend adds a search box (matches role names or descriptions), a status filter (All statuses, Routed, Inherits chat, Disabled), a sort select (by name, routed first, inherits first — applied within each section) and a density select (cards or compact one-line rows) — all compose with the phase tabs. A collapsible legend explains what each control does, each card carries a status badge (Routed, Inherits chat or Disabled), and the header summarizes the saved counts. Roles that inherit show the chat-default route on the card when the harness catalog exposes a chat default, and comfortable cards reserve their layout space (`content-visibility`) so scrolling stays smooth.
 

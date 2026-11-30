@@ -3,7 +3,7 @@
   "version": "0.4.0",
   "type": "module",
   "license": "MIT",
-  "description": "DeepSeek Harness (dsh) plugin: Orchestrator preset with model routing, reasoning-effort overrides and subagent role settings.",
+  "description": "DeepSeek Harness (dsh) plugin: Orchestrator preset with model routing, reasoning-effort, temperature overrides and subagent role settings.",
   "keywords": [
     "deepseek-harness",
     "dsh",

@@ -267,7 +267,7 @@ function parseRouteText(text) {
   return doc.toJS();
 }
 
-async function withMockHost({ agentsHome, llm, defaultSelection, agentTeams, config = {} }, run) {
+async function withMockHost({ agentsHome, llm, defaultSelection, agentTeams, sessionQuery, config = {} }, run) {
   const previousHome = process.env.DSH_AGENTS_HOME;
   process.env.DSH_AGENTS_HOME = agentsHome;
   const routes = new Map();
@@ -277,6 +277,7 @@ async function withMockHost({ agentsHome, llm, defaultSelection, agentTeams, con
       if (service === 'llm') return llm;
       if (service === 'agentTeams') return agentTeams;
       if (service === 'agentDefaultModel') return defaultSelection ? { currentSelection: () => defaultSelection } : undefined;
+      if (service === 'sessionQuery') return sessionQuery;
       return undefined;
     },
     on(event, listener) {
@@ -316,6 +317,39 @@ async function withMockHost({ agentsHome, llm, defaultSelection, agentTeams, con
   }
 }
 
+const ROLE_BINDING_KIND = 'agent-role-child-binding';
+
+function bindingMessage(roleId) {
+  return {
+    id: `m-${roleId}`,
+    source: {
+      kind: ROLE_BINDING_KIND,
+      binding: { version: 1, childId: 'child-1', roleId, persona: 'a role persona' }
+    }
+  };
+}
+
+function splicedEvent(...inserted) {
+  return { type: 'agent/inbox/spliced', seq: 0, data: { target: 'next-step', start: 0, inserted } };
+}
+
+function childAgent(inbox) {
+  return { id: 'child-1', session: { id: 'child-1', header: { origin: 'subagent' } }, inbox };
+}
+
+function observationFactory() {
+  const state = { disposed: 0 };
+  const obs = (events, inheritedEventCount) => ({
+    source: 'live',
+    header: {},
+    inheritedEventCount,
+    events,
+    cursor: events.length - 1,
+    [Symbol.dispose]() { state.disposed += 1; }
+  });
+  return { obs, state };
+}
+
 function assertCleanLfCard(filePath) {
   const raw = readFileSync(filePath);
   assert.ok(!raw.subarray(0, 3).equals(Buffer.from([0xEF, 0xBB, 0xBF])), `${filePath} must not carry a UTF-8 BOM`);
@@ -350,6 +384,7 @@ function validateCraftCard(cardsDir, role) {
   assert.equal(card.meta.hooks, undefined, `craft/agents/${role}.md must not declare ignored hooks: key`);
   assert.equal(card.meta.reasoningEffort, undefined, `craft/agents/${role}.md must not emit camelCase reasoningEffort`);
   assert.equal(card.meta.reasoning_effort, undefined, `craft/agents/${role}.md must not emit reasoning_effort`);
+  assert.equal(card.meta.temperature, undefined, `craft/agents/${role}.md must not emit temperature`);
   assert.ok(card.body.trim().length > 0, `craft/agents/${role}.md must have a non-empty body`);
   assert.doesNotMatch(card.body, /send_message\s*\(\s*\{[^}]*\btarget\s*:/, `craft/agents/${role}.md must use agent:, never target:`);
   assertNoLeaks(card.text, `craft/agents/${role}.md`);
@@ -365,6 +400,7 @@ function validateCraftParity(craftAgentsDir, mirrorDir) {
     assert.equal(mirror.meta.name, role, `craft/skills/dev-flow/agents/${role}.md name must equal ${role}`);
     assert.equal(mirror.meta.model, 'inherit', `craft/skills/dev-flow/agents/${role}.md must use model: inherit`);
     assert.equal(mirror.meta.provider, undefined, `craft/skills/dev-flow/agents/${role}.md must not declare a provider`);
+    assert.equal(mirror.meta.temperature, undefined, `craft/skills/dev-flow/agents/${role}.md must not emit temperature`);
     assert.equal(mirror.body, card.body, `craft/skills/dev-flow/agents/${role}.md Markdown body must be byte-identical to craft/agents/${role}.md`);
     assertNoLeaks(mirror.text, `craft/skills/dev-flow/agents/${role}.md`);
   }
@@ -570,6 +606,56 @@ await test('applyCardSettings: canonical reasoning_effort, reset cleanup, route-
   assert.equal(parseRouteText(bomOut).disabled, true);
 });
 
+await test('card temperature: parse accepts a finite number from 0 to 2 and rejects every other shape', () => {
+  for (const value of [0.3, 0, 2, 0.25]) {
+    const card = parseRoleCard(`---\nname: reviewer\ntemperature: ${value}\n---\nbody\n`);
+    assert.equal(card.temperature, value, `temperature ${value} must survive the parse`);
+  }
+  assert.equal(parseRoleCard('---\nname: reviewer\n---\nbody\n').temperature, undefined, 'a card without temperature must not carry the key');
+  for (const source of ['"0.3"', 'true', '', '.nan', '.inf', '-.inf', '-0.1', '2.1']) {
+    assert.throws(
+      () => parseRoleCard(`---\nname: reviewer\ntemperature: ${source}\n---\nbody\n`, 'test.md'),
+      /test\.md: frontmatter temperature must be a finite number from 0 to 2/,
+      `temperature: ${source} must be rejected`
+    );
+  }
+});
+
+await test('card temperature: applyCardSettings writes, clears and validates the key', () => {
+  const written = applyCardSettings(LF_CARD, { temperature: 0.7 });
+  assert.match(written, /temperature: 0\.7/);
+  assert.match(written, /# a comment the round-trip must keep/);
+  assert.ok(written.endsWith('---\n\nBody line\n'), 'the body must stay byte-identical');
+  assert.equal(parseRouteText(written).temperature, 0.7);
+
+  const cleared = applyCardSettings(written, { temperature: null });
+  assert.equal(parseRouteText(cleared).temperature, undefined, 'an explicit null must delete the key');
+  assert.ok(!cleared.includes('temperature'), 'the deleted key must leave no trace');
+
+  for (const invalid of [2.5, -0.1, 'x', Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(
+      () => applyCardSettings(LF_CARD, { temperature: invalid }),
+      /temperature must be null or a finite number from 0 to 2/,
+      `temperature ${String(invalid)} must be rejected`
+    );
+  }
+});
+
+await test('card temperature: survives a route change and a route reset while the effort keys still clear', () => {
+  const card = `---\nname: reviewer\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\nreasoning_effort: high\ntemperature: 0.5\n---\n\nBody\n`;
+  const routed = applyRouteToCard(card, { provider: EXAMPLE_HUB, model: 'flash-b' });
+  const routedMeta = parseRouteText(routed);
+  assert.equal(routedMeta.temperature, 0.5, 'a route change must keep the temperature');
+  assert.equal(routedMeta.reasoning_effort, undefined, 'a route change must still clear the effort keys');
+
+  const reset = applyRouteToCard(routed, null);
+  const resetMeta = parseRouteText(reset);
+  assert.equal(resetMeta.temperature, 0.5, 'a route reset must keep the temperature');
+  assert.equal(resetMeta.provider, undefined);
+  assert.equal(resetMeta.model, 'inherit');
+  assert.equal(resetMeta.reasoning_effort, undefined, 'a route reset must still clear the effort keys');
+});
+
 await test('fallback route: parse rules, write, reset and independence from the route pair', () => {
   const parsed = parseRoleCard(`---\nname: reviewer\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\nfallback:\n  provider: ${EXAMPLE_CLOUD}\n  model: reasoner-b\n---\nbody\n`);
   assert.deepEqual(parsed.fallback, { provider: EXAMPLE_CLOUD, model: 'reasoner-b' });
@@ -649,6 +735,271 @@ await test('HTTP API: GET .roles handles ENOENT, omits invalid cards, sorts alph
       } finally {
         console.warn = prevWarn;
       }
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('HTTP API: GET .roles surfaces the card temperature and reports null when the card has none', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-http-roles-temperature-'));
+  try {
+    const dir = path.join(tmpHome, 'agents');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'warm-role.md'), `---\nname: warm-role\ndescription: Warm\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\ntemperature: 0.4\n---\n\nBody\n`, 'utf8');
+    writeFileSync(path.join(dir, 'plain-role.md'), `---\nname: plain-role\ndescription: Plain\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\n---\n\nBody\n`, 'utf8');
+    writeFileSync(path.join(dir, 'bad-role.md'), `---\nname: bad-role\ndescription: Bad\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\ntemperature: 2.5\n---\n\nBody\n`, 'utf8');
+
+    await withMockHost({ agentsHome: tmpHome }, async ({ call }) => {
+      const prevWarn = console.warn;
+      const warns = [];
+      console.warn = (...a) => warns.push(a.join(' '));
+      try {
+        const { status, data } = await call(`/api/${NS}.roles`);
+        assert.equal(status, 200);
+        assert.deepEqual(data.roles.map((r) => r.id), ['plain-role', 'warm-role'], 'a card with an out-of-range temperature must be omitted from the list');
+        assert.equal(data.roles[0].temperature, null, 'a card without temperature must report null');
+        assert.equal(data.roles[1].temperature, 0.4, 'the roles summary must surface the card temperature');
+        assert.ok(warns.some((w) => w.includes('bad-role')), 'an invalid temperature must omit the card and log console.warn');
+      } finally {
+        console.warn = prevWarn;
+      }
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('HTTP API: POST .route accepts a valid temperature, writes it to the card and audits it', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-http-temperature-set-'));
+  try {
+    const dir = path.join(tmpHome, 'agents');
+    mkdirSync(dir, { recursive: true });
+    const cardFile = path.join(dir, 'planner.md');
+    writeFileSync(cardFile, `---\nname: planner\ndescription: Plans\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\n---\n\nPlan body\n`, 'utf8');
+    const auditFile = path.join(dir, '.orchestrator-audit.jsonl');
+
+    await withMockHost({ agentsHome: tmpHome, llm: undefined }, async ({ call }) => {
+      const saved = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner', temperature: 0.3 }) });
+      assert.equal(saved.status, 200, 'a valid temperature must be accepted');
+      assert.equal(saved.data.role.temperature, 0.3, 'the roles summary must carry the saved temperature');
+      assert.match(readFileSync(cardFile, 'utf8'), /temperature: 0\.3/, 'the card must carry the temperature key');
+
+      const lines = readFileSync(auditFile, 'utf8').split('\n').filter((line) => line.trim() !== '');
+      assert.equal(lines.length, 1, 'the save must append exactly ONE audit record');
+      const record = JSON.parse(lines[0]);
+      assert.equal(record.previous.temperature, null, 'the previous summary must report no temperature');
+      assert.equal(record.next.temperature, 0.3, 'the next summary must carry the saved temperature');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('HTTP API: POST .route clears the temperature with an explicit null and audits the reset', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-http-temperature-clear-'));
+  try {
+    const dir = path.join(tmpHome, 'agents');
+    mkdirSync(dir, { recursive: true });
+    const cardFile = path.join(dir, 'planner.md');
+    writeFileSync(cardFile, `---\nname: planner\ndescription: Plans\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\ntemperature: 0.3\n---\n\nPlan body\n`, 'utf8');
+    const auditFile = path.join(dir, '.orchestrator-audit.jsonl');
+
+    await withMockHost({ agentsHome: tmpHome, llm: undefined }, async ({ call }) => {
+      const cleared = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner', temperature: null }) });
+      assert.equal(cleared.status, 200, 'an explicit null must be accepted');
+      assert.equal(cleared.data.role.temperature, null, 'the roles summary must report no temperature');
+      assert.ok(!readFileSync(cardFile, 'utf8').includes('temperature'), 'the cleared card must not carry the key');
+
+      const lines = readFileSync(auditFile, 'utf8').split('\n').filter((line) => line.trim() !== '');
+      assert.equal(lines.length, 1, 'the save must append exactly ONE audit record');
+      const record = JSON.parse(lines[0]);
+      assert.equal(record.previous.temperature, 0.3, 'the previous summary must carry the cleared temperature');
+      assert.equal(record.next.temperature, null, 'the next summary must report the cleared temperature');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('HTTP API: POST .route temperature boundaries: 0 and 2 are accepted and a multi-decimal value survives', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-http-temperature-bounds-'));
+  try {
+    const dir = path.join(tmpHome, 'agents');
+    mkdirSync(dir, { recursive: true });
+    const cardFile = path.join(dir, 'planner.md');
+    writeFileSync(cardFile, `---\nname: planner\ndescription: Plans\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\n---\n\nPlan body\n`, 'utf8');
+
+    await withMockHost({ agentsHome: tmpHome, llm: undefined }, async ({ call }) => {
+      for (const value of [0, 2, 0.25]) {
+        const saved = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner', temperature: value }) });
+        assert.equal(saved.status, 200, `temperature ${value} must be accepted`);
+        assert.equal(saved.data.role.temperature, value, `the summary must report temperature ${value}`);
+        assert.equal(parseRouteText(readFileSync(cardFile, 'utf8')).temperature, value, `the card must carry temperature ${value}`);
+      }
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('HTTP API: POST .route rejects every out-of-range or non-number temperature and leaves the card untouched', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-http-temperature-invalid-'));
+  try {
+    const dir = path.join(tmpHome, 'agents');
+    mkdirSync(dir, { recursive: true });
+    const cardFile = path.join(dir, 'planner.md');
+    const cardText = `---\nname: planner\ndescription: Plans\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\n---\n\nPlan body\n`;
+    writeFileSync(cardFile, cardText, 'utf8');
+
+    await withMockHost({ agentsHome: tmpHome, llm: undefined }, async ({ call }) => {
+      for (const value of [-0.1, 2.1, '0.5', true, [], {}]) {
+        const refused = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner', temperature: value }) });
+        assert.equal(refused.status, 400, `temperature ${JSON.stringify(value)} must be refused`);
+        assert.equal(refused.data.error, 'temperature must be null or a finite number from 0 to 2', `temperature ${JSON.stringify(value)} must carry the exact error`);
+      }
+      const infinite = await call(`/api/${NS}.route`, { method: 'POST', body: '{"id":"planner","temperature":1e999}' });
+      assert.equal(infinite.status, 400, 'a non-finite temperature must be refused');
+      assert.equal(infinite.data.error, 'temperature must be null or a finite number from 0 to 2', 'a non-finite temperature must carry the exact error');
+      const absent = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'missing-role', temperature: 5 }) });
+      assert.equal(absent.status, 400, 'an out-of-range temperature must be refused before the card is looked up');
+      assert.equal(absent.data.error, 'temperature must be null or a finite number from 0 to 2', 'the pre-lookup refusal must carry the exact error');
+      assert.equal(readFileSync(cardFile, 'utf8'), cardText, 'a refused temperature must leave the card byte-identical');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('HTTP API: POST .route counts a temperature-only payload as a provided field', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-http-temperature-only-'));
+  try {
+    const dir = path.join(tmpHome, 'agents');
+    mkdirSync(dir, { recursive: true });
+    const cardFile = path.join(dir, 'planner.md');
+    writeFileSync(cardFile, `---\nname: planner\ndescription: Plans\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\n---\n\nPlan body\n`, 'utf8');
+
+    await withMockHost({ agentsHome: tmpHome, llm: undefined }, async ({ call }) => {
+      const empty = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner' }) });
+      assert.equal(empty.status, 400, 'a payload without any field must be refused');
+      assert.equal(empty.data.error, 'at least one field (provider/model, disabled, reasoningEffort, temperature, or fallback) must be provided', 'the at-least-one-field message must list the temperature');
+
+      const only = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner', temperature: 0.25 }) });
+      assert.equal(only.status, 200, 'a temperature-only payload must satisfy the at-least-one-field check');
+      assert.equal(only.data.role.temperature, 0.25);
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('HTTP API: POST .route resets the route and sets the temperature in the same payload', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-http-temperature-reset-'));
+  try {
+    const dir = path.join(tmpHome, 'agents');
+    mkdirSync(dir, { recursive: true });
+    const cardFile = path.join(dir, 'planner.md');
+    writeFileSync(cardFile, `---\nname: planner\ndescription: Plans\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\n---\n\nPlan body\n`, 'utf8');
+
+    await withMockHost({ agentsHome: tmpHome, llm: undefined }, async ({ call }) => {
+      const saved = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner', provider: null, model: null, temperature: 0.6 }) });
+      assert.equal(saved.status, 200, 'a route reset combined with a temperature must be accepted');
+      assert.equal(saved.data.role.provider, null, 'the reset must clear the provider');
+      assert.equal(saved.data.role.model, 'inherit', 'the reset must fall back to the inherited model');
+      assert.equal(saved.data.role.temperature, 0.6, 'the reset must not drop the temperature');
+      const meta = parseRouteText(readFileSync(cardFile, 'utf8'));
+      assert.equal(meta.model, 'inherit', 'the card must carry the inherited model');
+      assert.equal(meta.temperature, 0.6, 'the card must carry the temperature');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('HTTP API: POST .route answers unchanged:true for the current temperature and appends no audit record', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-http-temperature-noop-'));
+  try {
+    const dir = path.join(tmpHome, 'agents');
+    mkdirSync(dir, { recursive: true });
+    const cardFile = path.join(dir, 'planner.md');
+    writeFileSync(cardFile, `---\nname: planner\ndescription: Plans\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\n---\n\nPlan body\n`, 'utf8');
+    const auditFile = path.join(dir, '.orchestrator-audit.jsonl');
+
+    await withMockHost({ agentsHome: tmpHome, llm: undefined }, async ({ call }) => {
+      const first = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner', temperature: 0.3 }) });
+      assert.equal(first.status, 200, 'the first temperature save must succeed');
+      const bytesAfterFirst = readFileSync(cardFile, 'utf8');
+
+      const again = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner', temperature: 0.3 }) });
+      assert.equal(again.status, 200, 'an identical temperature must answer 200');
+      assert.equal(again.data.unchanged, true, 'an identical temperature must answer unchanged:true');
+      assert.equal(readFileSync(cardFile, 'utf8'), bytesAfterFirst, 'an unchanged save must not rewrite the card bytes');
+
+      const lines = readFileSync(auditFile, 'utf8').split('\n').filter((line) => line.trim() !== '');
+      assert.equal(lines.length, 1, 'the unchanged save must not append an audit record');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('HTTP API: POST .route refuses a temperature save in read-only mode', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-http-temperature-readonly-'));
+  try {
+    const dir = path.join(tmpHome, 'agents');
+    mkdirSync(dir, { recursive: true });
+    const cardFile = path.join(dir, 'planner.md');
+    const cardText = `---\nname: planner\ndescription: Plans\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\n---\n\nPlan body\n`;
+    writeFileSync(cardFile, cardText, 'utf8');
+
+    process.env.DSH_ORCHESTRATOR_READONLY = '1';
+    try {
+      await withMockHost({ agentsHome: tmpHome, llm: undefined }, async ({ call }) => {
+        const refused = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner', temperature: 0.5 }) });
+        assert.equal(refused.status, 403, 'the read-only gate must refuse a temperature save');
+        assert.equal(refused.data.code, 'readonly', 'the read-only 403 must carry the readonly code');
+      });
+    } finally {
+      delete process.env.DSH_ORCHESTRATOR_READONLY;
+    }
+    assert.equal(readFileSync(cardFile, 'utf8'), cardText, 'the refused save must leave the card byte-identical');
+  } finally {
+    delete process.env.DSH_ORCHESTRATOR_READONLY;
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('HTTP API: POST .route never consults the model catalog for a temperature save', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-http-temperature-catalog-'));
+  try {
+    const dir = path.join(tmpHome, 'agents');
+    mkdirSync(dir, { recursive: true });
+    const cardFile = path.join(dir, 'planner.md');
+    writeFileSync(cardFile, `---\nname: planner\ndescription: Plans\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\n---\n\nPlan body\n`, 'utf8');
+
+    let catalogCalls = 0;
+    let resolverCalls = 0;
+    const llm = {
+      listProviders: () => {
+        catalogCalls += 1;
+        throw new Error('the catalog must not be consulted for a temperature save');
+      },
+      listModels: async () => {
+        catalogCalls += 1;
+        throw new Error('the catalog must not be consulted for a temperature save');
+      },
+      resolveModelInfo: async () => {
+        resolverCalls += 1;
+        throw new Error('the model resolver must not be consulted for a temperature save');
+      }
+    };
+
+    await withMockHost({ agentsHome: tmpHome, llm }, async ({ call }) => {
+      const saved = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner', temperature: 0.45 }) });
+      assert.equal(saved.status, 200, 'a temperature save must not depend on the catalog');
+      assert.equal(saved.data.role.temperature, 0.45, 'the roles summary must carry the saved temperature');
+      assert.equal(catalogCalls, 0, 'a temperature save must never call the model catalog');
+      assert.equal(resolverCalls, 0, 'a temperature save must never call the model resolver');
     });
   } finally {
     rmSync(tmpHome, { recursive: true, force: true });
@@ -1146,6 +1497,27 @@ const flashCatalogLlm = () => ({
   })
 });
 
+await test('HTTP API: POST .route keeps the saved temperature when only the route changes', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-http-temperature-route-keep-'));
+  try {
+    const dir = path.join(tmpHome, 'agents');
+    mkdirSync(dir, { recursive: true });
+    const cardFile = path.join(dir, 'planner.md');
+    writeFileSync(cardFile, `---\nname: planner\ndescription: Plans\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\ntemperature: 0.4\n---\n\nPlan body\n`, 'utf8');
+
+    await withMockHost({ agentsHome: tmpHome, llm: flashCatalogLlm() }, async ({ call }) => {
+      const changed = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner', provider: EXAMPLE_HUB, model: 'flash-b' }) });
+      assert.equal(changed.status, 200, 'a route-only change must be accepted');
+      assert.equal(changed.data.role.temperature, 0.4, 'a route-only change must keep the saved temperature');
+      const meta = parseRouteText(readFileSync(cardFile, 'utf8'));
+      assert.equal(meta.temperature, 0.4, 'the card must keep the temperature after a route change');
+      assert.equal(meta.model, 'flash-b', 'the card must carry the new route');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
 await test('HTTP API: POST .route fallback set/reset validates against the live catalog and audits the pair', async () => {
   const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-http-fallback-'));
   try {
@@ -1353,6 +1725,629 @@ await test('agent/created listener: the panel team default mirrors the stock def
     }
     assert.equal(threw, false, 'an absent Agent Teams service must degrade to a no-op');
   } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+const ROLE_CARD_WITH_TEMPERATURE = '---\nname: repo-scout\ntemperature: 0.3\n---\n\nbody\n';
+
+function writeRoleCard(tmpHome, roleId, text) {
+  const cardsDir = path.join(tmpHome, 'agents');
+  mkdirSync(cardsDir, { recursive: true });
+  const file = path.join(cardsDir, `${roleId}.md`);
+  writeFileSync(file, text, 'utf8');
+  return file;
+}
+
+function countingSessionQuery(observations) {
+  const state = { calls: 0 };
+  const query = {
+    observeSession: async () => {
+      state.calls += 1;
+      const next = observations.shift();
+      if (typeof next === 'function') return next();
+      if (next instanceof Error) throw next;
+      return next;
+    }
+  };
+  return { query, state };
+}
+
+function waterfallListener(listeners) {
+  const registered = listeners.get('agent/request');
+  assert.ok(Array.isArray(registered) && registered.length === 1, 'exactly one agent/request listener must be registered');
+  return registered[0];
+}
+
+await test('role temperature hook: the claim-window log-only shape applies the card temperature on the first request', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-log-only-'));
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const events = [splicedEvent(bindingMessage('repo-scout'))];
+    assert.ok(!events.some((event) => event.type === 'user/message'), 'the fixture must carry no user/message event for the binding');
+    const { obs, state } = observationFactory();
+    const { query } = countingSessionQuery([obs(events, 0)]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const config = { provider: 'p', model: 'm' };
+      const out = await listener({ agent: childAgent({ nextTurn: [], nextStep: [] }) }, async () => config);
+      assert.equal(Object.hasOwn(out, 'temperature'), true, 'the applied config must carry its own temperature key');
+      assert.equal(out.temperature, 0.3, 'the card temperature must be applied');
+      assert.notEqual(out, config, 'an applied config must be a new object');
+      assert.equal(Object.hasOwn(config, 'temperature'), false, 'the next() config must not be mutated');
+      assert.equal(state.disposed, 1, 'the observation must be disposed');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: the claim-window inbox shape applies the card temperature on the first request', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-inbox-'));
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const { obs, state } = observationFactory();
+    const { query } = countingSessionQuery([obs([], 0)]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const config = { provider: 'p', model: 'm' };
+      const out = await listener({ agent: childAgent({ nextTurn: [], nextStep: [bindingMessage('repo-scout')] }) }, async () => config);
+      assert.equal(Object.hasOwn(out, 'temperature'), true, 'the applied config must carry its own temperature key');
+      assert.equal(out.temperature, 0.3, 'the card temperature must be applied');
+      assert.notEqual(out, config, 'an applied config must be a new object');
+      assert.equal(state.disposed, 1, 'the observation must be disposed');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: an inherited binding before the cut never reaches a forked child', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-inherited-'));
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const { obs } = observationFactory();
+    const log = [splicedEvent(bindingMessage('repo-scout')), { type: 'session/end-seed', seq: 1, data: { inherited: true } }];
+    const { query } = countingSessionQuery([obs(log, 2), obs(log, 0)]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const forked = { id: 'fork-1', session: { id: 'fork-1', header: { origin: 'subagent' } }, inbox: { nextTurn: [], nextStep: [] } };
+      const config = { provider: 'p', model: 'm' };
+      const out = await listener({ agent: forked }, async () => config);
+      assert.equal(out, config, 'a binding before the inherited cut must leave the config untouched');
+      const applied = await listener({ agent: forked }, async () => config);
+      assert.equal(applied.temperature, 0.3, 'the same log without a cut must apply the temperature');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: several distinct own bindings warn once and never pick one', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-distinct-'));
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const { obs } = observationFactory();
+    const { query } = countingSessionQuery([obs([splicedEvent(bindingMessage('repo-scout')), splicedEvent(bindingMessage('planner'))], 0)]);
+    const prevWarn = console.warn;
+    const warns = [];
+    console.warn = (...args) => warns.push(args.join(' '));
+    try {
+      await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+        const listener = waterfallListener(listeners);
+        const config = { provider: 'p', model: 'm' };
+        const out = await listener({ agent: childAgent({ nextTurn: [], nextStep: [] }) }, async () => config);
+        assert.equal(out, config, 'several distinct bindings must leave the config untouched');
+        assert.equal(warns.length, 1, 'several distinct bindings must warn exactly once');
+        assert.ok(warns[0].includes('applying the role temperature failed'), 'the warn must name the failing step');
+        await listener({ agent: childAgent({ nextTurn: [], nextStep: [] }) }, async () => config);
+        assert.equal(warns.length, 1, 'a cached no-role decision must not warn again');
+      });
+    } finally {
+      console.warn = prevWarn;
+    }
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: a binding recorded as a user/message event is applied', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-user-message-'));
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const { obs } = observationFactory();
+    const { query } = countingSessionQuery([obs([{ type: 'user/message', seq: 0, data: bindingMessage('repo-scout') }], 0)]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const out = await listener({ agent: childAgent({ nextTurn: [], nextStep: [] }) }, async () => ({ provider: 'p', model: 'm' }));
+      assert.equal(out.temperature, 0.3, 'a durable user/message binding must apply the temperature');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: an agent without any binding is decided once and stays untouched', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-no-binding-'));
+  try {
+    const { obs } = observationFactory();
+    const { query, state } = countingSessionQuery([obs([{ type: 'user/message', seq: 0, data: { id: 'u1', source: { kind: 'user' } } }], 0)]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const agent = childAgent({ nextTurn: [], nextStep: [] });
+      const config = { provider: 'p', model: 'm' };
+      const out = await listener({ agent }, async () => config);
+      assert.equal(out, config, 'an agent without a binding must keep the config by identity');
+      await listener({ agent }, async () => config);
+      assert.equal(state.calls, 1, 'the no-role decision must be resolved exactly once');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: an unresolved resolution is never cached and a late binding is picked up', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-retry-'));
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const { obs } = observationFactory();
+    const { query, state } = countingSessionQuery([obs([], 0), obs([splicedEvent(bindingMessage('repo-scout'))], 0)]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const agent = childAgent({ nextTurn: [], nextStep: [] });
+      const config = { provider: 'p', model: 'm' };
+      const out = await listener({ agent }, async () => config);
+      assert.equal(out, config, 'an empty own-event window must leave the config untouched');
+      const late = await listener({ agent }, async () => config);
+      assert.equal(late.temperature, 0.3, 'a late binding must be applied on the next request');
+      assert.equal(state.calls, 2, 'an unresolved resolution must be retried on the next request');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: an absent session query service degrades to a silent identity return', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-no-service-'));
+  try {
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: undefined }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const config = { provider: 'p', model: 'm' };
+      const out = await listener({ agent: childAgent({ nextTurn: [], nextStep: [] }) }, async () => config);
+      assert.equal(out, config, 'an absent session query service must leave the config untouched');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: an untrusted inherited cut is never guessed', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-untrusted-cut-'));
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const { obs } = observationFactory();
+    const { query } = countingSessionQuery([
+      obs([splicedEvent(bindingMessage('repo-scout'))], -1),
+      obs([splicedEvent(bindingMessage('repo-scout'))], 1.5),
+      obs([splicedEvent(bindingMessage('repo-scout'))], 99)
+    ]);
+    const prevWarn = console.warn;
+    const warns = [];
+    console.warn = (...args) => warns.push(args.join(' '));
+    try {
+      await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+        const listener = waterfallListener(listeners);
+        for (const agentId of ['cut-1', 'cut-2', 'cut-3']) {
+          const agent = { id: agentId, session: { id: agentId, header: { origin: 'subagent' } }, inbox: { nextTurn: [], nextStep: [] } };
+          const config = { provider: 'p', model: 'm' };
+          const out = await listener({ agent }, async () => config);
+          assert.equal(out, config, `an untrusted cut (${agentId}) must leave the config untouched`);
+        }
+        assert.equal(warns.length, 0, 'an untrusted cut is benign and must not warn');
+      });
+    } finally {
+      console.warn = prevWarn;
+    }
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: a card without temperature drops the stale persisted temperature', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-no-card-temperature-'));
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', '---\nname: repo-scout\n---\n\nbody\n');
+    const { obs } = observationFactory();
+    const { query } = countingSessionQuery([obs([splicedEvent(bindingMessage('repo-scout'))], 0)]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const config = { provider: 'p', model: 'm', temperature: 0.2 };
+      const out = await listener({ agent: childAgent({ nextTurn: [], nextStep: [] }) }, async () => config);
+      assert.equal(Object.hasOwn(out, 'temperature'), false, 'a card without temperature must leave the config without its own temperature key');
+      assert.equal(config.temperature, 0.2, 'the next() config must not be mutated');
+      assert.notEqual(out, config, 'a removed temperature must yield a new object');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: the next() config is never mutated and the route controls are preserved', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-preserve-'));
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const { obs } = observationFactory();
+    const { query } = countingSessionQuery([obs([splicedEvent(bindingMessage('repo-scout'))], 0)]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const config = { provider: 'p', model: 'm', reasoningEffort: 'high', maxTokens: 128, stop: ['X'], temperature: 0.9 };
+      const snapshot = structuredClone(config);
+      const out = await listener({ agent: childAgent({ nextTurn: [], nextStep: [] }) }, async () => config);
+      assert.deepEqual(config, snapshot, 'the next() config must not be mutated');
+      assert.notEqual(out, config, 'an applied config must be a new object');
+      assert.equal(out.provider, 'p', 'the provider must be preserved');
+      assert.equal(out.model, 'm', 'the model must be preserved');
+      assert.equal(out.reasoningEffort, 'high', 'the reasoning effort must be preserved');
+      assert.equal(out.maxTokens, 128, 'the output cap must be preserved');
+      assert.deepEqual(out.stop, ['X'], 'the stop sequences must be preserved');
+      assert.equal(out.temperature, 0.3, 'the card temperature must win over the persisted header');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: a failing resolver or card warns once and fails open', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-failures-'));
+  try {
+    const cardsDir = path.join(tmpHome, 'agents');
+    mkdirSync(cardsDir, { recursive: true });
+    mkdirSync(path.join(cardsDir, 'broken-card.md'), { recursive: true });
+    writeFileSync(path.join(cardsDir, 'invalid-card.md'), '---\nname: invalid-card\ntemperature: "x"\n---\n\nbody\n', 'utf8');
+    const { obs } = observationFactory();
+    const { query: throwingQuery } = countingSessionQuery([new Error('observation exploded'), new Error('observation exploded')]);
+    const { query: brokenCardQuery } = countingSessionQuery([obs([splicedEvent(bindingMessage('broken-card'))], 0)]);
+    const { query: invalidCardQuery } = countingSessionQuery([obs([splicedEvent(bindingMessage('invalid-card'))], 0)]);
+
+    const run = async ({ query, roleId }) => {
+      const prevWarn = console.warn;
+      const warns = [];
+      console.warn = (...args) => warns.push(args.join(' '));
+      try {
+        await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+          const listener = waterfallListener(listeners);
+          const agent = { id: `agent-${roleId}`, session: { id: `agent-${roleId}`, header: { origin: 'subagent' } }, inbox: { nextTurn: [], nextStep: [] } };
+          const config = { provider: 'p', model: 'm' };
+          const out = await listener({ agent }, async () => config);
+          assert.equal(out, config, 'a failure must return the next() config unchanged');
+          await listener({ agent }, async () => config);
+        });
+      } finally {
+        console.warn = prevWarn;
+      }
+      return warns;
+    };
+
+    const scenarios = [
+      { roleId: 'throw', query: throwingQuery, label: 'a rejecting observeSession' },
+      { roleId: 'broken', query: brokenCardQuery, label: 'an unreadable role card' },
+      { roleId: 'invalid', query: invalidCardQuery, label: 'an invalid role card' }
+    ];
+    for (const scenario of scenarios) {
+      const warns = await run(scenario);
+      assert.equal(warns.length, 1, `${scenario.label} must warn exactly once`);
+      assert.ok(warns[0].includes('applying the role temperature failed'), `${scenario.label} must name the failing step`);
+      for (const token of [WIN_HOME_TOKEN, POSIX_HOME_TOKEN]) {
+        assert.ok(!warns[0].toLowerCase().includes(token.toLowerCase()), `the warn must not carry a home token (${token})`);
+      }
+    }
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: a card reached through a symlinked directory is never read', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-symlink-'));
+  const outside = mkdtempSync(path.join(tmpdir(), 'map-t3-symlink-outside-'));
+  try {
+    // The escape the write route and the roles list already refuse: a card behind a linked directory.
+    writeFileSync(path.join(outside, 'repo-scout.md'), ROLE_CARD_WITH_TEMPERATURE, 'utf8');
+    const cardsDir = path.join(tmpHome, 'agents');
+    mkdirSync(cardsDir, { recursive: true });
+    symlinkSync(outside, path.join(cardsDir, 'linked'), 'junction');
+    const { obs } = observationFactory();
+    const { query } = countingSessionQuery([obs([splicedEvent(bindingMessage('linked/repo-scout'))], 0)]);
+    const prevWarn = console.warn;
+    const warns = [];
+    console.warn = (...args) => warns.push(args.join(' '));
+    try {
+      await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+        const listener = waterfallListener(listeners);
+        const config = { provider: 'p', model: 'm' };
+        const out = await listener({ agent: childAgent({ nextTurn: [], nextStep: [] }) }, async () => config);
+        assert.equal(out, config, 'a card behind a symlinked directory must leave the config untouched');
+        assert.equal(Object.hasOwn(out, 'temperature'), false, 'the escaped card must not contribute a temperature');
+      });
+    } finally {
+      console.warn = prevWarn;
+    }
+    assert.equal(warns.length, 1, 'the refused read must warn exactly once');
+    assert.ok(warns[0].includes('applying the role temperature failed'), 'the warn must name the failing step');
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: an oversized card is refused without being read', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-oversize-'));
+  try {
+    // A file past the read bound whose head still declares a temperature: without the bound the
+    // hook would read it and apply 0.3.
+    writeRoleCard(tmpHome, 'repo-scout', `${ROLE_CARD_WITH_TEMPERATURE}${'x'.repeat(5 * 1024 * 1024)}`);
+    const { obs } = observationFactory();
+    const { query } = countingSessionQuery([obs([splicedEvent(bindingMessage('repo-scout'))], 0)]);
+    const prevWarn = console.warn;
+    const warns = [];
+    console.warn = (...args) => warns.push(args.join(' '));
+    try {
+      await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+        const listener = waterfallListener(listeners);
+        const config = { provider: 'p', model: 'm' };
+        const out = await listener({ agent: childAgent({ nextTurn: [], nextStep: [] }) }, async () => config);
+        assert.equal(out, config, 'an oversized card must leave the config untouched');
+        assert.equal(Object.hasOwn(out, 'temperature'), false, 'an oversized card must not contribute a temperature');
+      });
+    } finally {
+      console.warn = prevWarn;
+    }
+    assert.equal(warns.length, 1, 'the refused read must warn exactly once');
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: a scan that throws mid-way still disposes the observation and fails open', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-dispose-'));
+  try {
+    const { obs, state } = observationFactory();
+    const exploding = {
+      source: 'live',
+      header: {},
+      inheritedEventCount: 0,
+      get events() { throw new Error('events exploded'); },
+      cursor: -1,
+      [Symbol.dispose]() { state.disposed += 1; }
+    };
+    const { query } = countingSessionQuery([exploding]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const config = { provider: 'p', model: 'm' };
+      const out = await listener({ agent: childAgent({ nextTurn: [], nextStep: [] }) }, async () => config);
+      assert.equal(out, config, 'a throwing scan must fail open');
+      assert.equal(state.disposed, 1, 'the observation must be disposed even when the scan throws');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: one agent resolves at most once and disposal prunes the entry', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-cache-'));
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const { obs } = observationFactory();
+    const { query, state } = countingSessionQuery([obs([splicedEvent(bindingMessage('repo-scout'))], 0), obs([splicedEvent(bindingMessage('repo-scout'))], 0)]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ emit, listeners }) => {
+      const listener = waterfallListener(listeners);
+      const agent = childAgent({ nextTurn: [], nextStep: [] });
+      const config = { provider: 'p', model: 'm' };
+      await listener({ agent }, async () => config);
+      await listener({ agent }, async () => config);
+      assert.equal(state.calls, 1, 'a resolved agent must not be resolved again');
+      await emit('agent/disposed', { agent });
+      await listener({ agent }, async () => config);
+      assert.equal(state.calls, 2, 'a disposed agent must resolve afresh');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: a card rewrite is picked up without a restart', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-mtime-'));
+  try {
+    const cardFile = writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const { obs } = observationFactory();
+    const { query } = countingSessionQuery([
+      obs([splicedEvent(bindingMessage('repo-scout'))], 0),
+      obs([splicedEvent(bindingMessage('repo-scout'))], 0),
+      obs([splicedEvent(bindingMessage('repo-scout'))], 0)
+    ]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const agent = childAgent({ nextTurn: [], nextStep: [] });
+      const config = { provider: 'p', model: 'm' };
+      const first = await listener({ agent }, async () => config);
+      assert.equal(first.temperature, 0.3, 'the first request must apply the card temperature');
+
+      writeFileSync(cardFile, '---\nname: repo-scout\ntemperature: 0.9\n---\n\nbody\n', 'utf8');
+      const bumped = new Date(Date.now() + 5000);
+      utimesSync(cardFile, bumped, bumped);
+      const second = await listener({ agent }, async () => config);
+      assert.equal(second.temperature, 0.9, 'a rewritten card must be applied without a restart');
+
+      writeFileSync(cardFile, '---\nname: repo-scout\n---\n\nbody\n', 'utf8');
+      const bumpedAgain = new Date(Date.now() + 10000);
+      utimesSync(cardFile, bumpedAgain, bumpedAgain);
+      const third = await listener({ agent }, async () => config);
+      assert.equal(Object.hasOwn(third, 'temperature'), false, 'a card without temperature must leave no own temperature key');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: a root agent is never scanned', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-root-'));
+  try {
+    const { obs } = observationFactory();
+    const { query, state } = countingSessionQuery([obs([], 0)]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ emit, listeners }) => {
+      const listener = waterfallListener(listeners);
+      const rootAgent = { id: 'root-1', session: { id: 'root-1', header: { origin: 'root' } }, inbox: { nextTurn: [], nextStep: [] } };
+      await emit('agent/created', { agent: rootAgent, source: 'startup' });
+      const config = { provider: 'p', model: 'm' };
+      const out = await listener({ agent: rootAgent }, async () => config);
+      assert.equal(out, config, 'a root agent must keep the config by identity');
+      assert.equal(state.calls, 0, 'a root agent must never be scanned');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: a subagent agent resolves at most once across requests', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-subagent-'));
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const { obs } = observationFactory();
+    const { query, state } = countingSessionQuery([obs([splicedEvent(bindingMessage('repo-scout'))], 0)]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ emit, listeners }) => {
+      const listener = waterfallListener(listeners);
+      const agent = childAgent({ nextTurn: [], nextStep: [] });
+      await emit('agent/created', { agent, source: 'startup' });
+      const config = { provider: 'p', model: 'm' };
+      const first = await listener({ agent }, async () => config);
+      assert.equal(first.temperature, 0.3, 'the first request must apply the card temperature');
+      await listener({ agent }, async () => config);
+      assert.equal(state.calls, 1, 'a subagent agent must resolve at most once');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: legacy agent/created and agent/disposed stubs are tolerated', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-stubs-'));
+  try {
+    await withMockHost({ agentsHome: tmpHome }, async ({ emit, listeners }) => {
+      const listener = waterfallListener(listeners);
+      await emit('agent/created', {});
+      await emit('agent/created', { agent: { session: { header: { origin: 'subagent' } } }, source: 'startup' });
+      await emit('agent/disposed', {});
+      const config = { provider: 'p', model: 'm' };
+      const out = await listener({ agent: { session: { header: { origin: 'subagent' } } } }, async () => config);
+      assert.equal(out, config, 'a stub agent without an id must keep the config by identity');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: the live-inbox nextTurn binding applies the card temperature on the first request', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-next-turn-'));
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const { obs } = observationFactory();
+    const { query } = countingSessionQuery([obs([], 0)]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const config = { provider: 'p', model: 'm' };
+      const out = await listener({ agent: childAgent({ nextTurn: [bindingMessage('repo-scout')], nextStep: [] }) }, async () => config);
+      assert.equal(Object.hasOwn(out, 'temperature'), true, 'the applied config must carry its own temperature key');
+      assert.equal(out.temperature, 0.3, 'a nextTurn binding must apply the card temperature');
+      assert.notEqual(out, config, 'an applied config must be a new object');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: the per-role card cache is reused when the card is rewritten with the same size and mtime', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-cache-'));
+  try {
+    const cardFile = writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const pinnedMtimeMs = 1700000000000;
+    utimesSync(cardFile, pinnedMtimeMs / 1000, pinnedMtimeMs / 1000);
+    const { obs } = observationFactory();
+    const { query } = countingSessionQuery([
+      obs([splicedEvent(bindingMessage('repo-scout'))], 0),
+      obs([splicedEvent(bindingMessage('repo-scout'))], 0)
+    ]);
+    const prevWarn = console.warn;
+    const warns = [];
+    console.warn = (...args) => warns.push(args.join(' '));
+    try {
+      await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+        const listener = waterfallListener(listeners);
+        const agent = childAgent({ nextTurn: [], nextStep: [] });
+        const config = { provider: 'p', model: 'm' };
+        const first = await listener({ agent }, async () => config);
+        assert.equal(first.temperature, 0.3, 'the first request must apply the card temperature');
+
+        const cached = statSync(cardFile);
+        assert.equal(cached.mtimeMs, pinnedMtimeMs, 'the pinned card must carry the pinned mtime');
+        writeFileSync(cardFile, '---\nname: repo-scout\ntemperature: 0.9\n---\n\nbody\n', 'utf8');
+        utimesSync(cardFile, pinnedMtimeMs / 1000, pinnedMtimeMs / 1000);
+        const rewritten = statSync(cardFile);
+        assert.equal(rewritten.mtimeMs, cached.mtimeMs, 'the rewritten card must keep the cached mtime');
+        assert.equal(rewritten.size, cached.size, 'the rewritten card must keep the cached size');
+
+        const second = await listener({ agent }, async () => config);
+        assert.equal(second.temperature, 0.3, 'an unchanged size and mtime must serve the cached temperature');
+        assert.equal(warns.length, 0, 'a cache hit must not warn');
+      });
+    } finally {
+      console.warn = prevWarn;
+    }
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: the session query is observed with the session id and no projection', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-observe-'));
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const { obs } = observationFactory();
+    const calls = [];
+    const query = {
+      observeSession: async (...args) => {
+        calls.push(args);
+        return obs([splicedEvent(bindingMessage('repo-scout'))], 0);
+      }
+    };
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const config = { provider: 'p', model: 'm' };
+      const out = await listener({ agent: childAgent({ nextTurn: [], nextStep: [] }) }, async () => config);
+      assert.equal(out.temperature, 0.3, 'the observed session must apply the card temperature');
+      assert.equal(calls.length, 1, 'the session must be observed exactly once');
+      assert.equal(calls[0][0], 'child-1', 'the session id must be the agent session id');
+      assert.equal(calls[0][1].projectionMode, 'none', 'the observation must ask for no projection');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await test('role temperature hook: read-only mode does not disable the role temperature', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-t3-readonly-'));
+  const prevEnv = process.env.DSH_ORCHESTRATOR_READONLY;
+  process.env.DSH_ORCHESTRATOR_READONLY = '1';
+  try {
+    writeRoleCard(tmpHome, 'repo-scout', ROLE_CARD_WITH_TEMPERATURE);
+    const { obs } = observationFactory();
+    const { query } = countingSessionQuery([obs([splicedEvent(bindingMessage('repo-scout'))], 0)]);
+    await withMockHost({ agentsHome: tmpHome, sessionQuery: query }, async ({ listeners }) => {
+      const listener = waterfallListener(listeners);
+      const out = await listener({ agent: childAgent({ nextTurn: [], nextStep: [] }) }, async () => ({ provider: 'p', model: 'm' }));
+      assert.equal(out.temperature, 0.3, 'read-only mode must not disable the role temperature');
+    });
+  } finally {
+    if (prevEnv === undefined) delete process.env.DSH_ORCHESTRATOR_READONLY;
+    else process.env.DSH_ORCHESTRATOR_READONLY = prevEnv;
     rmSync(tmpHome, { recursive: true, force: true });
   }
 });
@@ -3376,6 +4371,9 @@ const PANEL_KEYS = [
   'field.fallbackHelp',
   'field.fallbackProviderAria',
   'field.fallbackModelAria',
+  'field.temperature',
+  'field.temperatureHelp',
+  'field.temperatureAria',
   'fallback.none',
   'inherit.label',
   'effort.auto',
@@ -3408,6 +4406,8 @@ const PANEL_KEYS = [
   'legend.modelText',
   'legend.effort',
   'legend.effortText',
+  'legend.temperature',
+  'legend.temperatureText',
   'legend.disabled',
   'legend.disabledText',
   'legend.inherit',
@@ -3436,6 +4436,7 @@ const PANEL_KEYS = [
   'card.inheritHint',
   'card.fallbackSame',
   'card.noFallback',
+  'card.temperatureTag',
   'copyRoute.placeholder',
   'copyRoute.aria',
   'copyRoute.done',
@@ -3813,12 +4814,12 @@ await test('i18n structural gate: every panel string renders through t (sentinel
       const base = gateRoles.find((role) => role.id === payload.id);
       if (holdRoute) {
         return new Promise((resolve) => {
-          holdRoute = () => resolve(new Response(JSON.stringify({ ok: true, role: { ...base, disabled: payload.disabled ?? base.disabled, mtimeMs: base.mtimeMs + 10 } }), { status: 200 }));
+          holdRoute = () => resolve(new Response(JSON.stringify({ ok: true, role: { ...base, disabled: payload.disabled ?? base.disabled, temperature: payload.temperature === undefined ? (base.temperature ?? null) : payload.temperature, mtimeMs: base.mtimeMs + 10 } }), { status: 200 }));
         });
       }
       if (routeMode === '409') return new Response(JSON.stringify({ ok: false, error: 'stale mtime' }), { status: 409 });
       if (routeMode === 'unchanged') return new Response(JSON.stringify({ ok: true, unchanged: true, role: { ...base, disabled: payload.disabled ?? base.disabled } }), { status: 200 });
-      return new Response(JSON.stringify({ ok: true, role: { ...base, disabled: payload.disabled ?? base.disabled, mtimeMs: base.mtimeMs + 10 } }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, role: { ...base, disabled: payload.disabled ?? base.disabled, temperature: payload.temperature === undefined ? (base.temperature ?? null) : payload.temperature, mtimeMs: base.mtimeMs + 10 } }), { status: 200 });
     }
     if (url === `/api/${NS}.settings`) {
       if (opts?.method === 'POST') {
@@ -3836,6 +4837,22 @@ await test('i18n structural gate: every panel string renders through t (sentinel
   checkValue(app1.meta.label());
   let tree1 = await app1.settle();
   scanTree(tree1);
+  const gateTemperatureInput = findNodes(cardOf(tree1, 'planner'), (n) => n.type === 'input' && n.props.type === 'number' && n.props['aria-label'] === '⟦field.temperatureAria⟧')[0];
+  assert.ok(gateTemperatureInput, 'each card must render the temperature input through t');
+  gateTemperatureInput.props.onChange({ target: { value: '0.4' } });
+  tree1 = app1.renderCycle();
+  findNodes(tree1, (n) => n.type === 'select' && n.props['aria-label'] === '⟦density.aria⟧')[0].props.onChange({ target: { value: 'compact' } });
+  tree1 = app1.renderCycle();
+  scanTree(tree1);
+  assert.ok(collectText(tree1).join('').includes('⟦card.temperatureTag⟧'), 'a compact row with a drafted temperature must render card.temperatureTag through t');
+  findNodes(tree1, (n) => n.type === 'select' && n.props['aria-label'] === '⟦density.aria⟧')[0].props.onChange({ target: { value: 'comfortable' } });
+  tree1 = app1.renderCycle();
+  findNodes(cardOf(tree1, 'planner'), (n) => n.type === 'input' && n.props.type === 'number' && n.props['aria-label'] === '⟦field.temperatureAria⟧')[0].props.onChange({ target: { value: '' } });
+  tree1 = await app1.settle();
+  scanTree(tree1);
+  assert.ok(!collectText(cardOf(tree1, 'planner')).join('').includes('⟦card.dirtySuffix⟧'), 'the reset planner card must be clean again');
+  assert.equal(saveOf(cardOf(tree1, 'planner')).props.disabled, true, 'the reset planner card must not be saveable');
+  assert.equal(findNodes(tree1, (n) => n.type === 'select' && n.props['aria-label'] === '⟦density.aria⟧')[0].props.value, 'comfortable', 'the density select must be back to the comfortable density');
   const supportCta = findNodes(tree1, (n) => n.type === 'a' && n.props.className === 'dsh-ok-support-cta')[0];
   assert.ok(supportCta, 'the support banner must render the star call to action');
   assert.equal(supportCta.props.href, 'https://github.com/klaus-2/dsh-orchestrator-kit', 'the star call to action must open the repository');
@@ -4206,10 +5223,10 @@ await test('i18n structural gate: every panel string renders through t (sentinel
       const base = gateRoles.find((role) => role.id === payload.id);
       if (holdBatchRoute) {
         return new Promise((resolve) => {
-          holdBatchRoute = () => resolve(new Response(JSON.stringify({ ok: true, role: { ...base, provider: payload.provider ?? base.provider, model: payload.model === undefined ? base.model : (payload.model === null ? 'inherit' : payload.model), reasoningEffort: payload.reasoningEffort === undefined ? base.reasoningEffort : payload.reasoningEffort, disabled: payload.disabled ?? base.disabled, mtimeMs: base.mtimeMs + 10 } }), { status: 200 }));
+          holdBatchRoute = () => resolve(new Response(JSON.stringify({ ok: true, role: { ...base, provider: payload.provider ?? base.provider, model: payload.model === undefined ? base.model : (payload.model === null ? 'inherit' : payload.model), reasoningEffort: payload.reasoningEffort === undefined ? base.reasoningEffort : payload.reasoningEffort, temperature: payload.temperature === undefined ? (base.temperature ?? null) : payload.temperature, disabled: payload.disabled ?? base.disabled, mtimeMs: base.mtimeMs + 10 } }), { status: 200 }));
         });
       }
-      return new Response(JSON.stringify({ ok: true, role: { ...base, provider: payload.provider ?? base.provider, model: payload.model === undefined ? base.model : (payload.model === null ? 'inherit' : payload.model), reasoningEffort: payload.reasoningEffort === undefined ? base.reasoningEffort : payload.reasoningEffort, disabled: payload.disabled ?? base.disabled, mtimeMs: base.mtimeMs + 10 } }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, role: { ...base, provider: payload.provider ?? base.provider, model: payload.model === undefined ? base.model : (payload.model === null ? 'inherit' : payload.model), reasoningEffort: payload.reasoningEffort === undefined ? base.reasoningEffort : payload.reasoningEffort, temperature: payload.temperature === undefined ? (base.temperature ?? null) : payload.temperature, disabled: payload.disabled ?? base.disabled, mtimeMs: base.mtimeMs + 10 } }), { status: 200 });
     }
     return new Response(JSON.stringify({ ok: false }), { status: 404 });
   }, { sentinelBind: true });
@@ -5262,7 +6279,7 @@ await test('undo last save: reverse POST of the pre-save summary with the post-s
   holdUndo = true;
   undoButton.props.onClick();
   tree = await app.settle(false);
-  assert.deepEqual(JSON.parse(routePostsOf(vm).at(-1).opts.body), { id: 'zeta-custom', expectedMtimeMs: 3010, provider: null, model: null, disabled: false, reasoningEffort: null, fallback: null }, 'the undo POST must reverse the pre-save summary with the post-save mtime');
+  assert.deepEqual(JSON.parse(routePostsOf(vm).at(-1).opts.body), { id: 'zeta-custom', expectedMtimeMs: 3010, provider: null, model: null, disabled: false, reasoningEffort: null, temperature: null, fallback: null }, 'the undo POST must reverse the pre-save summary with the post-save mtime');
   const busyUndo = undoButtonsOf(cardOf(app.renderCycle(), 'zeta-custom'))[0];
   assert.equal(busyUndo.children[0], 'Undoing…', 'the in-flight undo must read undo.busy');
   assert.equal(saveOfCard(cardOf(app.renderCycle(), 'zeta-custom')).props.disabled, true, 'save must be disabled while undo is in flight');
@@ -5285,7 +6302,7 @@ await test('undo last save: reverse POST of the pre-save summary with the post-s
   assert.ok(plannerUndo, 'the route-dirty planner save must expose the undo button');
   plannerUndo.props.onClick();
   tree = await app.settle();
-  assert.deepEqual(JSON.parse(routePostsOf(vm)[plannerPosts + 1].opts.body), { id: 'planner', expectedMtimeMs: 1010, provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, fallback: null, disabled: false }, 'the route-dirty undo must carry the pre-save provider/model strings and clear the effort');
+  assert.deepEqual(JSON.parse(routePostsOf(vm)[plannerPosts + 1].opts.body), { id: 'planner', expectedMtimeMs: 1010, provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, temperature: null, fallback: null, disabled: false }, 'the route-dirty undo must carry the pre-save provider/model strings and clear the effort');
 
   routeMode = 'ok';
   checkboxOfId(tree, 'zeta-custom').props.onChange({ target: { checked: true } });
@@ -5585,7 +6602,7 @@ await test('density modes: compact one-line rows keep the same controls; grid ca
   assert.equal(plannerCard.props.style.contentVisibility, 'auto', 'comfortable cards must set contentVisibility');
   assert.equal(plannerCard.props.style.containIntrinsicSize, 'auto 220px', 'comfortable cards must set containIntrinsicSize');
   assert.ok(collectText(cardOf(tree, 'alpha-custom')).join('').includes('Inherits chat default: example-cloud / reasoner-d'), 'the inherit hint must render the chat default');
-  assert.equal(fieldHelpOf(cardOf(tree, 'planner')).length, 4, 'comfortable cards keep the four field help nodes (route pair, effort and fallback)');
+  assert.equal(fieldHelpOf(cardOf(tree, 'planner')).length, 5, 'comfortable cards keep the five field help nodes (route pair, effort, temperature and fallback)');
 
   const densitySelect = findNodes(tree, (n) => n.type === 'select' && n.props['aria-label'] === 'Density')[0];
   assert.ok(densitySelect, 'the density select must render');
@@ -5768,6 +6785,14 @@ await test('client.js pass-3 static markers: contentVisibility, undoSnapshots, p
   assert.ok(clientText.includes('undoSnapshots'), 'client.js must declare the undo snapshot map');
   assert.ok(clientText.includes('dsh-orchestrator-kit.prefs'), 'client.js must declare the prefs storage key');
   assert.ok(clientText.includes('aria-live'), 'client.js must declare aria-live regions');
+});
+
+await test('role temperature static guard: index.js never reads session events through the deprecated readers', () => {
+  const indexText = readFileSync(path.join(packageDir, 'index.js'), 'utf8');
+  for (const reader of ['snapshotEvents', 'eventAt', 'ownEvents']) {
+    assert.ok(!indexText.includes(reader), `index.js must never read session events through ${reader}`);
+  }
+  assert.ok(indexText.includes('observeSession'), 'index.js must read session events through observeSession');
 });
 
 const routePOSTsOf = (vm) => vm.fetchCalls.filter((call) => call.url === `/api/${NS}.route` && call.opts?.method === 'POST');
@@ -5983,6 +7008,482 @@ await test('routing profiles: export carries version and no mtimes; import valid
   app.unmount();
 });
 
+await test('role temperature (client wiring): export/import round-trip, preset null, copy-route carry, batch per-target rule and event summaries', async () => {
+  const tempRoles = [
+    { id: 'planner', name: 'planner', description: 'Plans the work', provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, temperature: 0.4, disabled: false, mtimeMs: 1000 },
+    { id: 'debugger', name: 'debugger', description: 'Debugs the work', provider: null, model: 'inherit', reasoningEffort: null, temperature: null, disabled: false, mtimeMs: 2000 },
+    { id: 'zeta-custom', name: 'zeta-custom', description: 'Custom Z', provider: null, model: 'inherit', reasoningEffort: null, temperature: null, disabled: false, mtimeMs: 3000 }
+  ];
+  const tempCatalog = { ok: true, available: true, degraded: false, default: null, groups: [{ provider: EXAMPLE_HUB, name: 'Example Hub', models: [{ id: 'flash-a', name: 'Flash A' }, { id: 'flash-b', name: 'Flash B' }] }] };
+  const tempEfforts = { ok: true, defaultEffort: 'medium', efforts: [{ id: 'high', name: 'High' }] };
+  let liveTempRoles = tempRoles.map((role) => ({ ...role }));
+  const tempRoleReply = (body) => {
+    const base = liveTempRoles.find((role) => role.id === body.id);
+    return {
+      ...base,
+      provider: body.provider === undefined ? base.provider : body.provider,
+      model: body.model === undefined ? base.model : (body.model === null ? 'inherit' : body.model),
+      reasoningEffort: body.reasoningEffort === undefined ? base.reasoningEffort : body.reasoningEffort,
+      temperature: body.temperature === undefined ? (base.temperature ?? null) : body.temperature,
+      disabled: body.disabled === undefined ? base.disabled : body.disabled,
+      mtimeMs: base.mtimeMs + 10
+    };
+  };
+  const tempVm = mountVmClient(async (url, opts) => {
+    if (url.startsWith(`/api/${NS}.roles`)) return new Response(JSON.stringify({ ok: true, roles: liveTempRoles }), { status: 200 });
+    if (url.startsWith(`/api/${NS}.catalog`)) return new Response(JSON.stringify(tempCatalog), { status: 200 });
+    if (url.startsWith(`/api/${NS}.efforts`)) return new Response(JSON.stringify(tempEfforts), { status: 200 });
+    if (url === `/api/${NS}.route`) {
+      const body = JSON.parse(opts.body);
+      const next = tempRoleReply(body);
+      liveTempRoles = liveTempRoles.map((role) => (role.id === body.id ? next : role));
+      return new Response(JSON.stringify({ ok: true, role: next }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: false }), { status: 404 });
+  });
+  const tempApp = tempVm.mountInstance();
+  let tempTree = await tempApp.settle();
+
+  const exportButtonOf = (tree) => findNodes(tree, (n) => n.type === 'button' && n.children[0] === 'Export profile')[0];
+  const fileInputOf = (tree) => findNodes(tree, (n) => n.type === 'input' && n.props.type === 'file')[0];
+  exportButtonOf(tempTree).props.onClick();
+  tempTree = tempApp.renderCycle();
+  const exportedTemp = JSON.parse(findNodes(tempTree, (n) => n.type === 'textarea')[0].props.value);
+  assert.equal(exportedTemp.roles.planner.temperature, 0.4, 'the export must carry the saved temperature of a routed role');
+  assert.equal(exportedTemp.roles.debugger.temperature, null, 'the export must carry a null temperature for a role without one');
+  assert.equal(exportedTemp.roles['zeta-custom'].temperature, null, 'the export must carry a null temperature for every role without one');
+
+  const importFile = fileInputOf(tempTree);
+  const importTemp = async (doc) => {
+    importFile.props.onChange({ target: { files: [{ text: async () => JSON.stringify(doc) }] } });
+    tempTree = await tempApp.settle();
+  };
+  const tempPosts = () => routePOSTsOf(tempVm).map((call) => JSON.parse(call.opts.body));
+
+  const postsBeforeNumber = routePOSTsOf(tempVm).length;
+  await importTemp({ version: 1, roles: { planner: { provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, temperature: 0.6, disabled: false } } });
+  const numberPost = tempPosts().at(-1);
+  assert.equal(numberPost.id, 'planner', 'a numeric temperature import must post the imported role');
+  assert.equal(numberPost.temperature, 0.6, 'a numeric temperature import must carry the number');
+  assert.ok(routePOSTsOf(tempVm).length > postsBeforeNumber, 'a numeric temperature import must issue a route POST');
+
+  await importTemp({ version: 1, roles: { planner: { provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, temperature: null, disabled: false } } });
+  assert.equal(tempPosts().at(-1).temperature, null, 'a null temperature import must carry an explicit null');
+
+  await importTemp({ version: 1, roles: { planner: { provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, disabled: false } } });
+  assert.ok(!('temperature' in tempPosts().at(-1)), 'a profile without a temperature key must not send one');
+
+  for (const bad of [2.5, '0.5', -1]) {
+    const postsBeforeBad = routePOSTsOf(tempVm).length;
+    await importTemp({ version: 1, roles: { planner: { provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, temperature: bad, disabled: false } } });
+    assert.ok(collectText(tempTree).join('').includes('Invalid profile: planner: temperature must be null or a number from 0 to 2'), `an invalid temperature must render the profile.invalid notice (${JSON.stringify(bad)})`);
+    assert.equal(routePOSTsOf(tempVm).length, postsBeforeBad, `an invalid temperature must issue zero route POSTs (${JSON.stringify(bad)})`);
+  }
+  tempApp.unmount();
+
+  const presetVm = mountVmClient(async (url, opts) => {
+    if (url === `/api/${NS}.route`) {
+      const body = JSON.parse(opts.body);
+      return new Response(JSON.stringify({ ok: true, role: tempRoleReply(body) }), { status: 200 });
+    }
+    if (url.startsWith(`/api/${NS}.roles`)) return new Response(JSON.stringify({ ok: true, roles: tempRoles }), { status: 200 });
+    if (url.startsWith(`/api/${NS}.catalog`)) return new Response(JSON.stringify(tempCatalog), { status: 200 });
+    if (url.startsWith(`/api/${NS}.efforts`)) return new Response(JSON.stringify(tempEfforts), { status: 200 });
+    return new Response(JSON.stringify({ ok: false }), { status: 404 });
+  });
+  const presetApp = presetVm.mountInstance();
+  let presetTree = await presetApp.settle();
+  const presetSelectOf = (tree, key) => findNodes(tree, (n) => n.type === 'select' && n.props['aria-label'] === key)[0];
+  const presetButtonOf = (tree, key) => findNodes(tree, (n) => n.type === 'button' && collectText(n).join('') === key)[0];
+  presetSelectOf(presetTree, 'Ready-made profiles').props.onChange({ target: { value: 'balanced' } });
+  presetSelectOf(presetApp.renderCycle(), 'Fast model…').props.onChange({ target: { value: JSON.stringify([EXAMPLE_HUB, 'flash-a']) } });
+  presetSelectOf(presetApp.renderCycle(), 'Strong model…').props.onChange({ target: { value: JSON.stringify([EXAMPLE_HUB, 'flash-b']) } });
+  presetTree = presetApp.renderCycle();
+  presetButtonOf(presetTree, 'Review').props.onClick();
+  presetTree = presetApp.renderCycle();
+  await presetButtonOf(presetTree, 'Apply profile').props.onClick();
+  presetTree = await presetApp.settle();
+  const presetBodies = routePOSTsOf(presetVm).map((call) => JSON.parse(call.opts.body));
+  assert.ok(presetBodies.length > 0, 'an applied preset must post every role');
+  for (const body of presetBodies) {
+    assert.equal(body.temperature, null, 'every preset POST must carry an explicit null temperature');
+  }
+  presetApp.unmount();
+
+  const copyVm = mountVmClient(async (url, opts) => {
+    if (url === `/api/${NS}.route`) {
+      const body = JSON.parse(opts.body);
+      return new Response(JSON.stringify({ ok: true, role: tempRoleReply(body) }), { status: 200 });
+    }
+    if (url.startsWith(`/api/${NS}.roles`)) return new Response(JSON.stringify({ ok: true, roles: tempRoles }), { status: 200 });
+    if (url.startsWith(`/api/${NS}.catalog`)) return new Response(JSON.stringify(tempCatalog), { status: 200 });
+    if (url.startsWith(`/api/${NS}.efforts`)) return new Response(JSON.stringify(tempEfforts), { status: 200 });
+    return new Response(JSON.stringify({ ok: false }), { status: 404 });
+  });
+  const copyApp = copyVm.mountInstance();
+  let copyTree = await copyApp.settle();
+  const copySelectOf = (tree, id) => findNodes(cardOf(tree, id), (n) => n.type === 'select' && String(n.props['aria-label'] ?? '').includes('Copy another role'))[0];
+  copySelectOf(copyTree, 'zeta-custom').props.onChange({ target: { value: 'planner' } });
+  copyTree = await copyApp.settle();
+  assert.equal(routePOSTsOf(copyVm).length, 0, 'copying a route must never save until the user presses Save');
+  const copySave = saveOfCard(cardOf(copyTree, 'zeta-custom'));
+  assert.equal(copySave.props.disabled, false, 'the copied draft must make the target card saveable');
+  await copySave.props.onClick();
+  copyTree = await copyApp.settle();
+  const copyBody = routePOSTsOf(copyVm).map((call) => JSON.parse(call.opts.body)).at(-1);
+  assert.equal(copyBody.id, 'zeta-custom', 'the copy save must post the target role');
+  assert.equal(copyBody.temperature, 0.4, 'a copied route must carry the source temperature');
+  copyApp.unmount();
+
+  const batchVm = mountVmClient(async (url, opts) => {
+    if (url === `/api/${NS}.route`) {
+      const body = JSON.parse(opts.body);
+      return new Response(JSON.stringify({ ok: true, role: tempRoleReply(body) }), { status: 200 });
+    }
+    if (url.startsWith(`/api/${NS}.roles`)) return new Response(JSON.stringify({ ok: true, roles: tempRoles }), { status: 200 });
+    if (url.startsWith(`/api/${NS}.catalog`)) return new Response(JSON.stringify(tempCatalog), { status: 200 });
+    if (url.startsWith(`/api/${NS}.efforts`)) return new Response(JSON.stringify(tempEfforts), { status: 200 });
+    return new Response(JSON.stringify({ ok: false }), { status: 404 });
+  });
+  const batchApp = batchVm.mountInstance();
+  let batchTree = await batchApp.settle();
+  const batchButtonOf = (tree) => findNodes(tree, (n) => n.type === 'button' && n.props['aria-label'] === 'Apply the current route to every role in Planning & Execution')[0];
+  batchTree = clickTab(batchTree, batchApp, 'Planning & Execution');
+  providerSelectOfCard(cardOf(batchTree, 'planner')).props.onChange({ target: { value: EXAMPLE_HUB } });
+  batchTree = batchApp.renderCycle();
+  modelSelectOfCard(cardOf(batchTree, 'planner')).props.onChange({ target: { value: 'flash-b' } });
+  batchTree = batchApp.renderCycle();
+  const readyBatch = batchButtonOf(batchTree);
+  assert.ok(readyBatch, 'a route-dirty source must keep the batch control rendered');
+  assert.equal(readyBatch.props.disabled, false, 'a route-dirty source must enable the batch control');
+  await readyBatch.props.onClick();
+  batchTree = await batchApp.settle();
+  const batchBodies = routePOSTsOf(batchVm).map((call) => JSON.parse(call.opts.body));
+  const batchPlanner = batchBodies.find((body) => body.id === 'planner');
+  const batchDebugger = batchBodies.find((body) => body.id === 'debugger');
+  assert.ok(batchPlanner, 'the batch must post the source card');
+  assert.ok(batchDebugger, 'the batch must post the other phase card');
+  assert.ok(!('temperature' in batchPlanner), 'the source card must not receive a temperature key when its draft equals its saved temperature');
+  assert.equal(batchDebugger.temperature, 0.4, 'a target whose saved temperature differs must receive the source temperature');
+  batchApp.unmount();
+
+  const eventsVm = mountVmClient(async (url) => {
+    if (url.startsWith(`/api/${NS}.roles`)) return new Response(JSON.stringify({ ok: true, roles: tempRoles }), { status: 200 });
+    if (url.startsWith(`/api/${NS}.catalog`)) return new Response(JSON.stringify(tempCatalog), { status: 200 });
+    if (url.startsWith(`/api/${NS}.efforts`)) return new Response(JSON.stringify(tempEfforts), { status: 200 });
+    if (url.startsWith(`/api/${NS}.events`)) {
+      return new Response(JSON.stringify({
+        ok: true,
+        skipped: 0,
+        events: [
+          { at: '2026-01-01T00:00:00.000Z', id: 'planner', previous: { provider: null, model: null }, next: { provider: EXAMPLE_HUB, model: 'flash-a', temperature: 0.4 }, origin: 'panel' },
+          { at: '2026-01-02T00:00:00.000Z', id: 'debugger', previous: { provider: EXAMPLE_HUB, model: 'flash-a' }, next: { provider: null, model: null, temperature: 0.4 }, origin: 'panel' }
+        ]
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: false }), { status: 404 });
+  });
+  const eventsApp = eventsVm.mountInstance();
+  let eventsTree = await eventsApp.settle();
+  const eventsDetails = findNodes(eventsTree, (n) => n.type === 'details' && (n.children ?? []).some((child) => child.type === 'summary' && collectText(child).join('').includes('Recent changes')))[0];
+  assert.ok(eventsDetails, 'the events section must render its summary');
+  eventsDetails.props.onToggle({ target: { open: true } });
+  eventsTree = await eventsApp.settle();
+  const eventsText = collectText(eventsTree).join('');
+  assert.ok(eventsText.includes(`${EXAMPLE_HUB}/flash-a · temp 0.4`), 'a routed event with a temperature must render the temperature suffix');
+  assert.ok(eventsText.includes('temperature 0.4'), 'a routeless event with a temperature must render the temperature summary');
+  eventsApp.unmount();
+});
+
+await test('role temperature (client wiring): a mixed profile is rejected as a whole and writes nothing', async () => {
+  const mixedRoles = [
+    { id: 'planner', name: 'planner', description: 'Plans the work', provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, temperature: 0.4, disabled: false, mtimeMs: 1000 },
+    { id: 'debugger', name: 'debugger', description: 'Debugs the work', provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, temperature: null, disabled: false, mtimeMs: 2000 }
+  ];
+  const mixedCatalog = { ok: true, available: true, degraded: false, default: null, groups: [{ provider: EXAMPLE_HUB, name: 'Example Hub', models: [{ id: 'flash-a', name: 'Flash A' }] }] };
+  const mixedEfforts = { ok: true, defaultEffort: 'medium', efforts: [] };
+  let liveMixedRoles = mixedRoles.map((role) => ({ ...role }));
+  const mixedVm = mountVmClient(async (url, opts) => {
+    if (url.startsWith(`/api/${NS}.roles`)) return new Response(JSON.stringify({ ok: true, roles: liveMixedRoles }), { status: 200 });
+    if (url.startsWith(`/api/${NS}.catalog`)) return new Response(JSON.stringify(mixedCatalog), { status: 200 });
+    if (url.startsWith(`/api/${NS}.efforts`)) return new Response(JSON.stringify(mixedEfforts), { status: 200 });
+    if (url === `/api/${NS}.route`) {
+      const body = JSON.parse(opts.body);
+      const base = liveMixedRoles.find((role) => role.id === body.id);
+      const next = {
+        ...base,
+        provider: body.provider === undefined ? base.provider : body.provider,
+        model: body.model === undefined ? base.model : (body.model === null ? 'inherit' : body.model),
+        reasoningEffort: body.reasoningEffort === undefined ? base.reasoningEffort : body.reasoningEffort,
+        temperature: body.temperature === undefined ? base.temperature : body.temperature,
+        disabled: body.disabled === undefined ? base.disabled : body.disabled,
+        mtimeMs: base.mtimeMs + 10
+      };
+      liveMixedRoles = liveMixedRoles.map((role) => (role.id === body.id ? next : role));
+      return new Response(JSON.stringify({ ok: true, role: next }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: false }), { status: 404 });
+  });
+  const mixedApp = mixedVm.mountInstance();
+  let mixedTree = await mixedApp.settle();
+  const mixedFileInput = findNodes(mixedTree, (n) => n.type === 'input' && n.props.type === 'file')[0];
+  const mixedTemperatureInputOf = (card) => findNodes(card, (n) => n.type === 'input' && n.props.type === 'number')[0];
+  const plannerDraftBefore = mixedTemperatureInputOf(cardOf(mixedTree, 'planner')).props.value;
+  const postsBeforeMixed = routePOSTsOf(mixedVm).length;
+  mixedFileInput.props.onChange({
+    target: {
+      files: [{
+        text: async () => JSON.stringify({
+          version: 1,
+          roles: {
+            planner: { provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, temperature: 0.6, disabled: false },
+            debugger: { provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, temperature: 2.5, disabled: false }
+          }
+        })
+      }]
+    }
+  });
+  mixedTree = await mixedApp.settle();
+  const mixedText = collectText(mixedTree).join('');
+  assert.ok(mixedText.includes('Invalid profile: debugger: temperature must be null or a number from 0 to 2'), 'a mixed profile must name the invalid role in the profile.invalid notice');
+  assert.equal(routePOSTsOf(mixedVm).length, postsBeforeMixed, 'a mixed profile must issue zero route POSTs');
+  assert.equal(mixedTemperatureInputOf(cardOf(mixedTree, 'planner')).props.value, plannerDraftBefore, 'a mixed profile must leave the valid role draft unchanged');
+  mixedApp.unmount();
+});
+
+await test('role temperature (panel field): typed values save, clear, undo and carry through both densities', async () => {
+  const panelRoles = [
+    { id: 'planner', name: 'planner', description: 'Plans the work', provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, temperature: null, disabled: false, mtimeMs: 1000 },
+    { id: 'debugger', name: 'debugger', description: 'Debugs the work', provider: null, model: 'inherit', reasoningEffort: null, temperature: null, disabled: false, mtimeMs: 1500 },
+    { id: 'zeta-custom', name: 'zeta-custom', description: 'Custom Z', provider: null, model: 'inherit', reasoningEffort: null, temperature: null, disabled: false, mtimeMs: 2000 }
+  ];
+  const panelCatalog = { ok: true, available: true, degraded: false, default: null, groups: [{ provider: EXAMPLE_HUB, name: 'Example Hub', models: [{ id: 'flash-a', name: 'Flash A' }, { id: 'flash-b', name: 'Flash B' }] }] };
+  const panelEfforts = { ok: true, defaultEffort: 'medium', efforts: [{ id: 'high', name: 'High' }] };
+  let livePanelRoles = panelRoles.map((role) => ({ ...role }));
+  const panelReply = (body) => {
+    const base = livePanelRoles.find((role) => role.id === body.id);
+    return {
+      ...base,
+      provider: body.provider === undefined ? base.provider : body.provider,
+      model: body.model === undefined ? base.model : (body.model === null ? 'inherit' : body.model),
+      reasoningEffort: body.reasoningEffort === undefined ? base.reasoningEffort : body.reasoningEffort,
+      temperature: body.temperature === undefined ? (base.temperature ?? null) : body.temperature,
+      disabled: body.disabled === undefined ? base.disabled : body.disabled,
+      mtimeMs: base.mtimeMs + 10
+    };
+  };
+  const panelHandler = async (url, opts) => {
+    if (url.startsWith(`/api/${NS}.roles`)) return new Response(JSON.stringify({ ok: true, roles: livePanelRoles }), { status: 200 });
+    if (url.startsWith(`/api/${NS}.catalog`)) return new Response(JSON.stringify(panelCatalog), { status: 200 });
+    if (url.startsWith(`/api/${NS}.efforts`)) return new Response(JSON.stringify(panelEfforts), { status: 200 });
+    if (url === `/api/${NS}.route`) {
+      const body = JSON.parse(opts.body);
+      const next = panelReply(body);
+      livePanelRoles = livePanelRoles.map((role) => (role.id === body.id ? next : role));
+      return new Response(JSON.stringify({ ok: true, role: next }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: false }), { status: 404 });
+  };
+  const temperatureInputOf = (card) => findNodes(card, (n) => n.type === 'input' && n.props.type === 'number')[0];
+  const panelPosts = (vm) => routePOSTsOf(vm).map((call) => JSON.parse(call.opts.body));
+
+  const vm = mountVmClient(panelHandler);
+  const app = vm.mountInstance();
+  let tree = await app.settle();
+  const plannerCard = cardOf(tree, 'planner');
+  const input = temperatureInputOf(plannerCard);
+  assert.ok(input, 'a comfortable card must render the temperature input');
+  assert.equal(input.props.min, 0, 'the temperature input must pin the lower bound');
+  assert.equal(input.props.max, 2, 'the temperature input must pin the upper bound');
+  assert.equal(input.props.step, 0.1, 'the temperature input must pin the step');
+  assert.equal(input.props.value, '', 'a role without a saved temperature must render an empty input');
+  assert.equal(input.props.disabled, false, 'the temperature input must stay enabled on a routed role');
+
+  input.props.onChange({ target: { value: '0.7' } });
+  tree = app.renderCycle();
+  assert.equal(saveOfCard(cardOf(tree, 'planner')).props.disabled, false, 'a typed temperature must enable Save');
+  await saveOfCard(cardOf(tree, 'planner')).props.onClick();
+  tree = await app.settle();
+  const typedPost = panelPosts(vm).at(-1);
+  assert.equal(typedPost.id, 'planner', 'the typed temperature must post its own role');
+  assert.equal(typedPost.temperature, 0.7, 'the typed temperature must post the number');
+  assert.equal(temperatureInputOf(cardOf(tree, 'planner')).props.value, '0.7', 'the saved temperature must feed back into the input');
+
+  for (const invalid of ['2.1', 'abc']) {
+    const postsBefore = routePOSTsOf(vm).length;
+    temperatureInputOf(cardOf(app.renderCycle(), 'planner')).props.onChange({ target: { value: invalid } });
+    tree = app.renderCycle();
+    assert.equal(saveOfCard(cardOf(tree, 'planner')).props.disabled, true, `an invalid temperature (${invalid}) must keep Save disabled`);
+    await saveOfCard(cardOf(tree, 'planner')).props.onClick();
+    tree = await app.settle();
+    assert.equal(routePOSTsOf(vm).length, postsBefore, `an invalid temperature (${invalid}) must issue no route POST`);
+  }
+
+  temperatureInputOf(cardOf(app.renderCycle(), 'planner')).props.onChange({ target: { value: '' } });
+  tree = app.renderCycle();
+  assert.equal(saveOfCard(cardOf(tree, 'planner')).props.disabled, false, 'clearing a saved temperature must enable Save');
+  await saveOfCard(cardOf(tree, 'planner')).props.onClick();
+  tree = await app.settle();
+  assert.equal(panelPosts(vm).at(-1).temperature, null, 'clearing a saved temperature must post an explicit null');
+  assert.equal(temperatureInputOf(cardOf(tree, 'planner')).props.value, '', 'the cleared temperature must feed back as an empty input');
+
+  temperatureInputOf(cardOf(app.renderCycle(), 'planner')).props.onChange({ target: { value: '0.5' } });
+  tree = app.renderCycle();
+  await saveOfCard(cardOf(tree, 'planner')).props.onClick();
+  tree = await app.settle();
+  const undoButton = undoButtonsOf(cardOf(tree, 'planner'))[0];
+  assert.ok(undoButton, 'a temperature-only save must expose the undo control');
+  await undoButton.props.onClick();
+  tree = await app.settle();
+  assert.equal(panelPosts(vm).at(-1).temperature, null, 'the undo of a temperature-only save must restore the previous temperature');
+  app.unmount();
+
+  const inheritVm = mountVmClient(panelHandler);
+  const inheritApp = inheritVm.mountInstance();
+  let inheritTree = await inheritApp.settle();
+  const inheritInput = temperatureInputOf(cardOf(inheritTree, 'zeta-custom'));
+  assert.ok(inheritInput, 'an inherit card must render the temperature input');
+  assert.equal(inheritInput.props.disabled, false, 'the temperature input must stay enabled on an inherit route');
+  inheritInput.props.onChange({ target: { value: '1.2' } });
+  inheritTree = inheritApp.renderCycle();
+  assert.equal(saveOfCard(cardOf(inheritTree, 'zeta-custom')).props.disabled, false, 'a temperature-only change on an inherit route must enable Save');
+  await saveOfCard(cardOf(inheritTree, 'zeta-custom')).props.onClick();
+  inheritTree = await inheritApp.settle();
+  assert.equal(panelPosts(inheritVm).at(-1).temperature, 1.2, 'a temperature-only save on an inherit route must post the number');
+  inheritApp.unmount();
+
+  const readonlyVm = mountVmClient(async (url) => {
+    if (url.startsWith(`/api/${NS}.roles`)) return new Response(JSON.stringify({ ok: true, roles: panelRoles, readOnly: true }), { status: 200 });
+    if (url.startsWith(`/api/${NS}.catalog`)) return new Response(JSON.stringify(panelCatalog), { status: 200 });
+    if (url.startsWith(`/api/${NS}.efforts`)) return new Response(JSON.stringify(panelEfforts), { status: 200 });
+    return new Response(JSON.stringify({ ok: false }), { status: 404 });
+  });
+  const readonlyApp = readonlyVm.mountInstance();
+  const readonlyTree = await readonlyApp.settle();
+  assert.equal(temperatureInputOf(cardOf(readonlyTree, 'planner')).props.disabled, true, 'read-only mode must disable the temperature input');
+  readonlyApp.unmount();
+
+  const copyVm = mountVmClient(panelHandler);
+  const copyApp = copyVm.mountInstance();
+  let copyTree = await copyApp.settle();
+  temperatureInputOf(cardOf(copyTree, 'planner')).props.onChange({ target: { value: '0.9' } });
+  copyTree = copyApp.renderCycle();
+  const copySelect = findNodes(cardOf(copyTree, 'zeta-custom'), (n) => n.type === 'select' && String(n.props['aria-label'] ?? '').includes('Copy another role'))[0];
+  copySelect.props.onChange({ target: { value: 'planner' } });
+  copyTree = copyApp.renderCycle();
+  assert.equal(temperatureInputOf(cardOf(copyTree, 'zeta-custom')).props.value, '0.9', 'the copy route must carry the unsaved source temperature');
+  await saveOfCard(cardOf(copyTree, 'zeta-custom')).props.onClick();
+  copyTree = await copyApp.settle();
+  assert.equal(panelPosts(copyVm).at(-1).temperature, 0.9, 'the copy save must post the copied temperature');
+  copyApp.unmount();
+
+  const batchVm = mountVmClient(panelHandler);
+  const batchApp = batchVm.mountInstance();
+  let batchTree = await batchApp.settle();
+  batchTree = clickTab(batchTree, batchApp, 'Planning & Execution');
+  temperatureInputOf(cardOf(batchTree, 'planner')).props.onChange({ target: { value: '0.6' } });
+  batchTree = batchApp.renderCycle();
+  const batchButton = findNodes(batchTree, (n) => n.type === 'button' && n.props['aria-label'] === 'Apply the current route to every role in Planning & Execution')[0];
+  assert.ok(batchButton, 'a temperature-dirty source must keep the batch control rendered');
+  assert.equal(batchButton.props.disabled, false, 'a temperature-only dirty source must enable the batch control');
+  await batchButton.props.onClick();
+  batchTree = await batchApp.settle();
+  const batchBodies = panelPosts(batchVm);
+  const batchDebugger = batchBodies.find((body) => body.id === 'debugger');
+  assert.ok(batchDebugger, 'the batch must post the other phase card');
+  assert.equal(batchDebugger.temperature, 0.6, 'the batch must carry the source temperature to the target');
+  batchApp.unmount();
+
+  const densityVm = mountVmClient(panelHandler);
+  const densityApp = densityVm.mountInstance();
+  let densityTree = await densityApp.settle();
+  assert.equal(temperatureInputOf(cardOf(densityTree, 'planner')).props.min, 0, 'the comfortable density must pin the lower bound');
+  assert.equal(temperatureInputOf(cardOf(densityTree, 'planner')).props.max, 2, 'the comfortable density must pin the upper bound');
+  assert.equal(temperatureInputOf(cardOf(densityTree, 'planner')).props.step, 0.1, 'the comfortable density must pin the step');
+  findNodes(densityTree, (n) => n.type === 'select' && n.props['aria-label'] === 'Density')[0].props.onChange({ target: { value: 'compact' } });
+  densityTree = densityApp.renderCycle();
+  const compactInput = temperatureInputOf(cardOf(densityTree, 'planner'));
+  assert.ok(compactInput, 'a compact row must render the temperature input');
+  assert.equal(compactInput.props.min, 0, 'the compact density must pin the lower bound');
+  assert.equal(compactInput.props.max, 2, 'the compact density must pin the upper bound');
+  assert.equal(compactInput.props.step, 0.1, 'the compact density must pin the step');
+  densityApp.unmount();
+});
+
+await test('role temperature (client wiring): the undo of a save over an existing temperature restores the saved number', async () => {
+  const undoRoles = [
+    { id: 'planner', name: 'planner', description: 'Plans the work', provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, temperature: 0.4, disabled: false, mtimeMs: 1000 }
+  ];
+  const undoCatalog = { ok: true, available: true, degraded: false, default: null, groups: [{ provider: EXAMPLE_HUB, name: 'Example Hub', models: [{ id: 'flash-a', name: 'Flash A' }] }] };
+  const undoEfforts = { ok: true, defaultEffort: 'medium', efforts: [{ id: 'high', name: 'High' }] };
+  let liveUndoRoles = undoRoles.map((role) => ({ ...role }));
+  const undoHandler = async (url, opts) => {
+    if (url.startsWith(`/api/${NS}.roles`)) return new Response(JSON.stringify({ ok: true, roles: liveUndoRoles }), { status: 200 });
+    if (url.startsWith(`/api/${NS}.catalog`)) return new Response(JSON.stringify(undoCatalog), { status: 200 });
+    if (url.startsWith(`/api/${NS}.efforts`)) return new Response(JSON.stringify(undoEfforts), { status: 200 });
+    if (url === `/api/${NS}.route`) {
+      const body = JSON.parse(opts.body);
+      const base = liveUndoRoles.find((role) => role.id === body.id);
+      const next = {
+        ...base,
+        provider: body.provider === undefined ? base.provider : body.provider,
+        model: body.model === undefined ? base.model : (body.model === null ? 'inherit' : body.model),
+        reasoningEffort: body.reasoningEffort === undefined ? base.reasoningEffort : body.reasoningEffort,
+        temperature: body.temperature === undefined ? base.temperature : body.temperature,
+        disabled: body.disabled === undefined ? base.disabled : body.disabled,
+        mtimeMs: base.mtimeMs + 10
+      };
+      liveUndoRoles = liveUndoRoles.map((role) => (role.id === body.id ? next : role));
+      return new Response(JSON.stringify({ ok: true, role: next }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: false }), { status: 404 });
+  };
+
+  const undoVm = mountVmClient(undoHandler);
+  const undoApp = undoVm.mountInstance();
+  let undoTree = await undoApp.settle();
+  const undoTemperatureInputOf = (card) => findNodes(card, (n) => n.type === 'input' && n.props.type === 'number')[0];
+  assert.equal(undoTemperatureInputOf(cardOf(undoTree, 'planner')).props.value, '0.4', 'the saved temperature must feed into the input');
+
+  undoTemperatureInputOf(cardOf(undoApp.renderCycle(), 'planner')).props.onChange({ target: { value: '0.7' } });
+  undoTree = undoApp.renderCycle();
+  await saveOfCard(cardOf(undoTree, 'planner')).props.onClick();
+  undoTree = await undoApp.settle();
+  assert.equal(routePOSTsOf(undoVm).map((call) => JSON.parse(call.opts.body)).at(-1).temperature, 0.7, 'the typed temperature must be posted before the undo');
+
+  const undoControl = undoButtonsOf(cardOf(undoTree, 'planner'))[0];
+  assert.ok(undoControl, 'the save must expose the undo control');
+  await undoControl.props.onClick();
+  undoTree = await undoApp.settle();
+  const undoPost = routePOSTsOf(undoVm).map((call) => JSON.parse(call.opts.body)).at(-1);
+  assert.equal(undoPost.temperature, 0.4, 'the undo must restore the previous temperature as a number, not as null');
+  assert.equal(undoTemperatureInputOf(cardOf(undoTree, 'planner')).props.value, '0.4', 'the undo must feed the restored temperature back into the input');
+  undoApp.unmount();
+});
+
+await test('role temperature (client wiring): a compact badge interpolates the drafted temperature value', async () => {
+  const badgeRoles = [
+    { id: 'planner', name: 'planner', description: 'Plans the work', provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, temperature: 0.25, disabled: false, mtimeMs: 1000 }
+  ];
+  const badgeHandler = async (url) => {
+    if (url.startsWith(`/api/${NS}.roles`)) return new Response(JSON.stringify({ ok: true, roles: badgeRoles }), { status: 200 });
+    if (url.startsWith(`/api/${NS}.catalog`)) return new Response(JSON.stringify({ ok: true, available: true, degraded: false, default: null, groups: [] }), { status: 200 });
+    if (url.startsWith(`/api/${NS}.efforts`)) return new Response(JSON.stringify({ ok: true, defaultEffort: 'medium', efforts: [] }), { status: 200 });
+    return new Response(JSON.stringify({ ok: false }), { status: 404 });
+  };
+
+  const badgeVm = mountVmClient(badgeHandler);
+  const badgeApp = badgeVm.mountInstance();
+  let badgeTree = await badgeApp.settle();
+  findNodes(badgeTree, (n) => n.type === 'select' && n.props['aria-label'] === 'Density')[0].props.onChange({ target: { value: 'compact' } });
+  badgeTree = badgeApp.renderCycle();
+  const badgeText = collectText(badgeTree).join('');
+  assert.ok(badgeText.includes('temp 0.25'), 'the compact badge must interpolate the drafted temperature value');
+  assert.ok(!badgeText.includes('temp undefined'), 'the compact badge must never render an undefined value');
+  assert.ok(!badgeText.includes('temp 0,25'), 'the compact badge must not locale-format the temperature value');
+  badgeApp.unmount();
+});
+
 await test('audit trail: append inside the write lock, relative-only records with no secrets, best-effort failure, and the bounded events route', async () => {
   const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-audit-trail-'));
   try {
@@ -6009,8 +7510,8 @@ await test('audit trail: append inside the write lock, relative-only records wit
         const record = JSON.parse(lines[0]);
         assert.equal(typeof record.at, 'string' && record.at.length > 0 ? 'string' : 'not-string', 'the audit record must carry a timestamp');
         assert.equal(record.id, 'planner', 'the audit record must carry the role id');
-        assert.deepEqual(record.previous, { provider: null, model: null, reasoningEffort: null, fallback: null, disabled: false }, 'the audit record must summarize the previous meta');
-        assert.deepEqual(record.next, { provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: 'high', fallback: null, disabled: false }, 'the audit record must summarize the next meta');
+        assert.deepEqual(record.previous, { provider: null, model: null, reasoningEffort: null, temperature: null, fallback: null, disabled: false }, 'the audit record must summarize the previous meta');
+        assert.deepEqual(record.next, { provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: 'high', temperature: null, fallback: null, disabled: false }, 'the audit record must summarize the next meta');
         assert.equal(record.origin, 'panel', 'the audit record must carry the panel origin');
         assert.equal(JSON.stringify(record).includes(secretFixture), false, 'the audit record must never carry a secret-shaped value');
         assert.equal(JSON.stringify(record).includes(tmpHome), false, 'the audit record must never carry an absolute path');
@@ -6025,7 +7526,7 @@ await test('audit trail: append inside the write lock, relative-only records wit
         await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner', expectedMtimeMs: currentMtime, disabled: true }) });
         const afterToggle = readFileSync(auditFile, 'utf8').split('\n').filter((line) => line.trim() !== '');
         assert.equal(afterToggle.length, 2, 'the next audited save must append a second record');
-        assert.deepEqual(JSON.parse(afterToggle[1]).next, { provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: 'high', fallback: null, disabled: true }, 'the second record must summarize the disabled toggle');
+        assert.deepEqual(JSON.parse(afterToggle[1]).next, { provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: 'high', temperature: null, fallback: null, disabled: true }, 'the second record must summarize the disabled toggle');
       });
 
       chmodSync(dir, 0o555);
@@ -6116,6 +7617,32 @@ await test('audit trail: append inside the write lock, relative-only records wit
     });
   } finally {
     rmSync(emptyHome, { recursive: true, force: true });
+  }
+});
+
+await test('audit trail: the record carries the card temperature in both the previous and the next summary', async () => {
+  const tmpHome = mkdtempSync(path.join(tmpdir(), 'map-audit-temperature-'));
+  try {
+    const dir = path.join(tmpHome, 'agents');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'planner.md'), `---\nname: planner\ndescription: Plans\nprovider: ${EXAMPLE_HUB}\nmodel: flash-a\ntemperature: 0.6\n---\n\nPlan body\n`, 'utf8');
+    const auditFile = path.join(dir, '.orchestrator-audit.jsonl');
+
+    await withMockHost({ agentsHome: tmpHome, llm: flashCatalogLlm() }, async ({ call }) => {
+      const roles = await call(`/api/${NS}.roles`);
+      const planner = roles.data.roles.find((role) => role.id === 'planner');
+      assert.equal(planner.temperature, 0.6, 'the roles summary must carry the card temperature');
+      const { status } = await call(`/api/${NS}.route`, { method: 'POST', body: JSON.stringify({ id: 'planner', expectedMtimeMs: planner.mtimeMs, provider: EXAMPLE_HUB, model: 'flash-b' }) });
+      assert.equal(status, 200, 'the audited save must succeed');
+
+      const lines = readFileSync(auditFile, 'utf8').split('\n').filter((line) => line.trim() !== '');
+      assert.equal(lines.length, 1, 'the save must append exactly ONE audit record');
+      const record = JSON.parse(lines[0]);
+      assert.deepEqual(record.previous, { provider: EXAMPLE_HUB, model: 'flash-a', reasoningEffort: null, temperature: 0.6, fallback: null, disabled: false }, 'the previous summary must carry the card temperature');
+      assert.deepEqual(record.next, { provider: EXAMPLE_HUB, model: 'flash-b', reasoningEffort: null, temperature: 0.6, fallback: null, disabled: false }, 'the next summary must carry the temperature that survived the route change');
+    });
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
   }
 });
 
@@ -6474,8 +8001,13 @@ await test('npm pack: dry-run file list matches the frozen 109-entry contract an
     const packed = spawnSync('npm pack --pack-destination ' + JSON.stringify(tmp), { cwd: packageDir, encoding: 'utf8', shell: true });
     assert.equal(packed.status, 0, `npm pack must succeed: ${packed.stderr}`);
     const tarball = path.join(tmp, `${PKG.name}-${PKG.version}.tgz`);
-    const extracted = spawnSync('tar', ['--force-local', '-xzf', tarball, '-C', tmp], { encoding: 'utf8' });
-    assert.equal(extracted.status, 0, `tar extraction must succeed: ${extracted.stderr}`);
+    // `--force-local` exists only in GNU tar and bsdtar aborts on it, so detect the tar implementation instead of the platform.
+    const tarProbe = spawnSync('tar', ['--version'], { encoding: 'utf8' });
+    const tarBanner = typeof tarProbe.stdout === 'string' ? tarProbe.stdout : '';
+    const tarProbeError = typeof tarProbe.stderr === 'string' ? tarProbe.stderr : '';
+    const tarArgs = tarBanner.includes('GNU') ? ['--force-local', '-xzf', tarball, '-C', tmp] : ['-xzf', tarball, '-C', tmp];
+    const extracted = spawnSync('tar', tarArgs, { encoding: 'utf8' });
+    assert.equal(extracted.status, 0, `tar extraction must succeed: ${extracted.stderr}${tarProbeError ? ` | tar --version failed: ${tarProbeError}` : ''}`);
     const packedRoot = path.join(tmp, 'package');
     const packedFiles = [];
     const visit = (dir) => {
@@ -6872,9 +8404,9 @@ await test('recommended model tier: every shipped role carries one tier, custom 
 
 await test('client.js byte budget: measured size stays under the versioned 172032-byte ceiling with no self-adjustment', () => {
   const size = statSync(path.join(packageDir, 'client.js')).size;
-  assert.equal(size, 164110, 'client.js must stay byte-identical at the measured 164110 bytes');
+  assert.equal(size, 168432, 'client.js must stay byte-identical at the measured 168432 bytes');
   assert.equal(CLIENT_BYTE_CEILING, 172032, 'the versioned ceiling must stay 172032 bytes (168 KiB)');
-  assert.equal(CLIENT_BYTE_CEILING - size, 7922, 'the headroom must stay 7922 bytes');
+  assert.equal(CLIENT_BYTE_CEILING - size, 3600, 'the headroom must stay 3600 bytes');
   assert.ok(size <= CLIENT_BYTE_CEILING, `client.js is ${size} bytes; ceiling is ${CLIENT_BYTE_CEILING} (168 KiB) — bump the versioned ceiling by explicit commit or split a chunk (C17)`);
 });
 
@@ -6950,16 +8482,16 @@ await test('pass-5 docs and static markers: six reference docs carry their secti
   const docAnchors = {
     'docs/glossary.md': ['role', 'phase', 'harness catalog', 'reasoning effort', 'inherit', 'route', 'dispatch', 'batch', 'profile', 'audit trail', 'readonly', 'content-visibility', 'expectedMtimeMs'],
     'docs/recipes.md': ['economical', 'balanced', 'max-quality', 'provider', 'model', 'reasoning_effort', 'disabled'],
-    'docs/role-card.md': ['name', 'description', 'provider', 'model', 'reasoning_effort', 'disabled', '65536', 'CRLF', 'BOM'],
-    'docs/architecture.md': ['expectedMtimeMs', 'withFileLock', 'writeFileAtomic', 'realpath', 'audit', '409', '503', 'update checking'],
+    'docs/role-card.md': ['name', 'description', 'provider', 'model', 'reasoning_effort', 'temperature', 'disabled', '65536', 'CRLF', 'BOM'],
+    'docs/architecture.md': ['expectedMtimeMs', 'withFileLock', 'writeFileAtomic', 'realpath', 'audit', '409', '503', 'inheritedEventCount', 'unresolved', 'agent/request', 'agent/disposed', 'fail-open', 'update checking'],
     'docs/troubleshooting.md': ['400', '409', '503', '403', 'readonly', 'coverage', 'byte'],
-    'docs/api.md': ['roles', 'catalog', 'efforts', 'route', 'events', 'diagnostics', 'update', 'readOnly']
+    'docs/api.md': ['roles', 'catalog', 'efforts', 'route', 'events', 'diagnostics', 'update', 'readOnly', 'temperature']
   };
   const docSections = {
     'docs/glossary.md': ['## Localized terms', '## Code identifiers (no panel key)'],
     'docs/recipes.md': ['## 1. Economical', '## 2. Balanced', '## 3. Max quality'],
     'docs/role-card.md': ['## Fields the writer reads', '## Field rules', '## Strict parsing and limits', '## What a save changes'],
-    'docs/architecture.md': ['## Trust boundary', '## The save sequence, in execution order', '## Audit trail', '## Route surface', '## Update checking'],
+    'docs/architecture.md': ['## Trust boundary', '## The save sequence, in execution order', '## Audit trail', '## Route surface', '## Role temperature at request time', '## Update checking'],
     'docs/troubleshooting.md': ['## Save and validation failures', '## Batch, profile and diagnostics failures', '## Installer and verification gates'],
     'docs/api.md': ['## Route summary', '## GET roles', '## GET catalog', '## GET efforts', '## POST route', '## GET events', '## GET diagnostics', '## GET update']
   };

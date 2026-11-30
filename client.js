@@ -73,6 +73,9 @@ window.__ModuleLoader__.load({
         'field.fallbackHelp': 'One-shot retry route when the role route hits quota, rate limits or an outage. Empty retries on the session default.',
         'field.fallbackProviderAria': 'Fallback provider for {name}',
         'field.fallbackModelAria': 'Fallback model for {name}',
+        'field.temperature': 'Temperature',
+        'field.temperatureHelp': 'Sampling temperature for this role, 0 to 2. Empty uses the provider default.',
+        'field.temperatureAria': 'Temperature for {name}',
         'fallback.none': 'None — session default',
         'inherit.label': 'Chat default (inherit)',
         'effort.auto': 'Auto (model default)',
@@ -105,6 +108,8 @@ window.__ModuleLoader__.load({
         'legend.modelText': ' — which model the role runs on.',
         'legend.effort': 'Reasoning effort',
         'legend.effortText': ' — how long the model thinks before answering.',
+        'legend.temperature': 'Temperature',
+        'legend.temperatureText': ' — how random the role\'s answers are (0 to 2). Empty keeps the provider default; a value applies on inherit routes too.',
         'legend.disabled': 'Disabled',
         'legend.disabledText': ' — skip the role when dispatching work.',
         'legend.inherit': 'Chat default (inherit)',
@@ -133,6 +138,7 @@ window.__ModuleLoader__.load({
         'card.inheritHint': 'Inherits chat default: {provider} / {model}',
         'card.fallbackSame': 'The fallback repeats the primary route; pick another model or None.',
         'card.noFallback': 'No fallback',
+        'card.temperatureTag': 'temp {value}',
         'copyRoute.placeholder': 'Copy route from…',
         'copyRoute.aria': 'Copy another role’s route into {name}',
         'copyRoute.done': 'Copied from {name}; review and press Save to keep it.',
@@ -262,6 +268,9 @@ window.__ModuleLoader__.load({
         'field.fallbackHelp': 'Rota de retry única quando a rota do papel esgota quota, sofre rate limits ou fica indisponível. Vazio faz o retry no default da sessão.',
         'field.fallbackProviderAria': 'Provedor de fallback de {name}',
         'field.fallbackModelAria': 'Modelo de fallback de {name}',
+        'field.temperature': 'Temperatura',
+        'field.temperatureHelp': 'Temperatura de amostragem deste papel, de 0 a 2. Vazio usa o padrão do provedor.',
+        'field.temperatureAria': 'Temperatura de {name}',
         'fallback.none': 'Nenhum — default da sessão',
         'inherit.label': 'Padrão do chat (herdar)',
         'effort.auto': 'Automático (padrão do modelo)',
@@ -294,6 +303,8 @@ window.__ModuleLoader__.load({
         'legend.modelText': ' — em qual modelo o papel executa.',
         'legend.effort': 'Esforço de raciocínio',
         'legend.effortText': ' — quanto tempo o modelo pensa antes de responder.',
+        'legend.temperature': 'Temperatura',
+        'legend.temperatureText': ' — quão aleatórias são as respostas do papel (0 a 2). Vazio mantém o padrão do provedor; um valor também vale em rotas herdadas.',
         'legend.disabled': 'Desativado',
         'legend.disabledText': ' — ignora o papel ao despachar trabalho.',
         'legend.inherit': 'Padrão do chat (herdar)',
@@ -328,6 +339,7 @@ window.__ModuleLoader__.load({
         'card.inheritHint': 'Herdando o padrão do chat: {provider} / {model}',
         'card.fallbackSame': 'O fallback repete a rota principal; escolha outro modelo ou Nenhum.',
         'card.noFallback': 'Sem fallback',
+        'card.temperatureTag': 'temp {value}',
         'copyRoute.placeholder': 'Copiar rota de…',
         'copyRoute.aria': 'Copiar a rota de outro papel para {name}',
         'copyRoute.done': 'Copiado de {name}; revise e clique em Salvar para manter.',
@@ -457,6 +469,9 @@ window.__ModuleLoader__.load({
         'field.fallbackHelp': '角色路由遇到配额、限流或故障时的一次性重试路由。留空则在会话默认模型上重试。',
         'field.fallbackProviderAria': '{name} 的后备提供商',
         'field.fallbackModelAria': '{name} 的后备模型',
+        'field.temperature': '温度',
+        'field.temperatureHelp': '此角色的采样温度，0 到 2。留空使用提供商默认值。',
+        'field.temperatureAria': '{name} 的温度',
         'fallback.none': '无 — 会话默认',
         'inherit.label': '对话默认（继承）',
         'effort.auto': '自动（模型默认）',
@@ -489,6 +504,8 @@ window.__ModuleLoader__.load({
         'legend.modelText': ' — 此角色运行于哪个模型。',
         'legend.effort': '推理强度',
         'legend.effortText': ' — 模型在回答前思考多久。',
+        'legend.temperature': '温度',
+        'legend.temperatureText': ' — 角色回答的随机程度（0 到 2）。留空保持提供商默认值；设值后在继承路由上同样生效。',
         'legend.disabled': '已禁用',
         'legend.disabledText': ' — 分派工作时跳过此角色。',
         'legend.inherit': '对话默认（继承）',
@@ -523,6 +540,7 @@ window.__ModuleLoader__.load({
         'card.inheritHint': '继承对话默认：{provider} / {model}',
         'card.fallbackSame': '回退路由与主路由相同；请选择其他模型或“无”。',
         'card.noFallback': '无回退',
+        'card.temperatureTag': '温度 {value}',
         'copyRoute.placeholder': '复制路由自…',
         'copyRoute.aria': '将其他角色的路由复制到 {name}',
         'copyRoute.done': '已从 {name} 复制；请检查后点击保存。',
@@ -1034,14 +1052,15 @@ window.__ModuleLoader__.load({
       const nextProvider = typeof next?.provider === 'string' ? next.provider : null;
       const nextModel = typeof next?.model === 'string' ? next.model : null;
       const effort = typeof next?.reasoningEffort === 'string' ? next.reasoningEffort : null;
+      const temperature = typeof next?.temperature === 'number' && Number.isFinite(next.temperature) ? next.temperature : null;
       if (nextProvider === null || nextModel === null) {
-        return typeof previous?.disabled === 'boolean' && previous.disabled === false && next?.disabled === true
-          ? 'disabled'
-          : 'cleared';
+        if (typeof previous?.disabled === 'boolean' && previous.disabled === false && next?.disabled === true) return 'disabled';
+        return temperature !== null ? `temperature ${String(temperature)}` : 'cleared';
       }
       const route = `${nextProvider}/${nextModel}`;
       const withEffort = effort !== null ? `${route} (${effort})` : route;
-      return next?.disabled === true ? `${withEffort} · disabled` : withEffort;
+      const today = next?.disabled === true ? `${withEffort} · disabled` : withEffort;
+      return temperature !== null ? `${today} · temp ${String(temperature)}` : today;
     };
 
     const buildProfileOf = (list) => ({
@@ -1051,6 +1070,7 @@ window.__ModuleLoader__.load({
         provider: role.provider || null,
         model: role.model && role.model !== 'inherit' ? role.model : null,
         reasoningEffort: role.reasoningEffort ?? null,
+        temperature: role.temperature ?? null,
         fallback: role.fallbackProvider && role.fallbackModel ? { provider: role.fallbackProvider, model: role.fallbackModel } : null,
         disabled: role.disabled === true
       }]))
@@ -1101,12 +1121,17 @@ window.__ModuleLoader__.load({
         if (typeof value.disabled !== 'boolean') {
           return { ok: false, detail: `${id}: disabled must be a boolean` };
         }
+        if (value.temperature !== undefined && value.temperature !== null
+          && (typeof value.temperature !== 'number' || !Number.isFinite(value.temperature) || value.temperature < 0 || value.temperature > 2)) {
+          return { ok: false, detail: `${id}: temperature must be null or a number from 0 to 2` };
+        }
         entries.push({
           id,
           provider: value.provider,
           model: value.model,
           reasoningEffort: typeof value.reasoningEffort === 'string' ? value.reasoningEffort : null,
           fallback: value.fallback === undefined ? undefined : (typeof value.fallback === 'object' && value.fallback !== null ? { provider: value.fallback.provider, model: value.fallback.model } : null),
+          temperature: value.temperature === undefined ? undefined : value.temperature,
           disabled: value.disabled
         });
       }
@@ -1141,12 +1166,20 @@ window.__ModuleLoader__.load({
       return { results, aborted, cancelled };
     }
 
+    const parseTemperature = (text) => {
+      if (text === '') return null;
+      const value = Number(text);
+      if (!Number.isFinite(value) || value < 0 || value > 2) return undefined;
+      return value;
+    };
+
     const normalizeDraft = (role) => ({
       provider: role.provider ?? '',
       model: role.model === 'inherit' ? '' : (role.model ?? ''),
       reasoningEffort: role.reasoningEffort ?? '',
       fallbackProvider: role.fallbackProvider ?? '',
       fallbackModel: role.fallbackModel ?? '',
+      temperature: role.temperature == null ? '' : String(role.temperature),
       disabled: role.disabled === true
     });
 
@@ -1154,18 +1187,20 @@ window.__ModuleLoader__.load({
       const routeDirty = draft.provider !== base.provider || draft.model !== base.model;
       const effortDirty = draft.reasoningEffort !== base.reasoningEffort;
       const fallbackDirty = draft.fallbackProvider !== base.fallbackProvider || draft.fallbackModel !== base.fallbackModel;
+      const temperatureDirty = draft.temperature !== base.temperature;
+      const temperatureValid = parseTemperature(draft.temperature) !== undefined;
       const disabledDirty = draft.disabled !== base.disabled;
-      const dirty = routeDirty || effortDirty || disabledDirty || fallbackDirty;
+      const dirty = routeDirty || effortDirty || disabledDirty || fallbackDirty || temperatureDirty;
       const isInherit = draft.provider === '' || draft.model === '';
       const routeComplete = !routeDirty || (draft.provider === '' ? draft.model === '' : draft.model !== '');
       const fallbackComplete = !fallbackDirty || (draft.fallbackProvider === '' ? draft.fallbackModel === '' : draft.fallbackModel !== '');
       const effortAllowed = !effortDirty
         || (draft.provider === '' && draft.model === '' && draft.reasoningEffort === '')
         || (draft.provider !== '' && draft.model !== '');
-      const complete = routeComplete && effortAllowed && fallbackComplete;
+      const complete = routeComplete && effortAllowed && fallbackComplete && temperatureValid;
       const fallbackSame = !isInherit && draft.fallbackProvider === draft.provider && draft.fallbackModel === draft.model;
       const saveBlocked = !dirty || !complete || (catalogEmpty && (routeDirty || fallbackDirty)) || (fallbackSame && (routeDirty || fallbackDirty));
-      return { routeDirty, effortDirty, disabledDirty, fallbackDirty, dirty, isInherit, complete, fallbackSame, saveBlocked };
+      return { routeDirty, effortDirty, disabledDirty, fallbackDirty, temperatureDirty, temperatureValid, dirty, isInherit, complete, fallbackSame, saveBlocked };
     }
 
     function groupRoles(list) {
@@ -1575,6 +1610,9 @@ window.__ModuleLoader__.load({
           if (state.effortDirty && draft.provider !== '') {
             payload.reasoningEffort = draft.reasoningEffort === '' ? null : draft.reasoningEffort;
           }
+          if (state.temperatureDirty) {
+            payload.temperature = parseTemperature(draft.temperature);
+          }
 
           setSavingId(role.id);
           setHighlightId(null);
@@ -1591,6 +1629,7 @@ window.__ModuleLoader__.load({
                 provider: base.provider === '' ? null : base.provider,
                 model: base.model === '' ? null : base.model,
                 reasoningEffort: base.reasoningEffort === '' ? null : base.reasoningEffort,
+                temperature: base.temperature === '' ? null : Number(base.temperature),
                 fallback: base.fallbackProvider === '' ? null : { provider: base.fallbackProvider, model: base.fallbackModel },
                 disabled: base.disabled
               }
@@ -1639,6 +1678,7 @@ window.__ModuleLoader__.load({
             model: entry.summary.model,
             disabled: entry.summary.disabled,
             reasoningEffort: entry.summary.reasoningEffort,
+            temperature: entry.summary.temperature,
             fallback: entry.summary.fallback
           };
           try {
@@ -1691,6 +1731,7 @@ window.__ModuleLoader__.load({
             payload.provider = batchTarget.provider;
             payload.model = batchTarget.model;
             if (batchTarget.reasoningEffort !== null && batchTarget.provider !== '') payload.reasoningEffort = batchTarget.reasoningEffort;
+            if (batchTarget.temperature !== normalizeDraft(role).temperature) payload.temperature = parseTemperature(batchTarget.temperature);
             return postSettings(payload);
           }, { alive: () => mountState.mounted, shouldCancel: () => cancelRef.current });
 
@@ -1738,14 +1779,15 @@ window.__ModuleLoader__.load({
             const draft = drafts?.[role.id];
             if (!draft) return false;
             const state = evaluateDraftState(draft, normalizeDraft(role), catalogEmpty);
-            return (state.routeDirty || state.effortDirty) && draft.provider !== '' && draft.model !== '';
+            return (state.routeDirty || state.effortDirty || state.temperatureDirty) && draft.provider !== '' && draft.model !== '';
           });
           if (!target) return null;
           const draft = drafts[target.id];
           return {
             provider: draft.provider,
             model: draft.model,
-            reasoningEffort: draft.reasoningEffort === '' ? null : draft.reasoningEffort
+            reasoningEffort: draft.reasoningEffort === '' ? null : draft.reasoningEffort,
+            temperature: draft.temperature
           };
         };
 
@@ -1787,6 +1829,7 @@ window.__ModuleLoader__.load({
               model: entry.model,
               disabled: entry.disabled,
               reasoningEffort: entry.reasoningEffort,
+              ...(entry.temperature === undefined ? {} : { temperature: entry.temperature }),
               ...(entry.fallback === undefined ? {} : { fallback: entry.fallback })
             };
             if (typeof role?.mtimeMs === 'number' && Number.isFinite(role.mtimeMs) && role.mtimeMs >= 0) {
@@ -1836,7 +1879,7 @@ window.__ModuleLoader__.load({
           return { version: 1, roles: Object.fromEntries((roles ?? []).map((role) => {
             const useDeep = goal === 'rigorous' || (goal === 'balanced' && role.recommendedTier === 'deep');
             const primary = useDeep ? deep : fast;
-            return [role.id, { ...primary, reasoningEffort: null, fallback: fastKey === deepKey ? null : (useDeep ? fast : deep), disabled: role.disabled === true }];
+            return [role.id, { ...primary, reasoningEffort: null, temperature: null, fallback: fastKey === deepKey ? null : (useDeep ? fast : deep), disabled: role.disabled === true }];
           })) };
         };
 
@@ -2106,6 +2149,15 @@ window.__ModuleLoader__.load({
             !isInherit && effortMissing ? h('option', { value: draft.reasoningEffort }, t('effort.savedUnavailable', { effort: draft.reasoningEffort })) : null,
             efforts.map((effort) => h('option', { key: effort.id, value: effort.id, title: effort.description },
               effort.name === effort.id ? effort.name : t('option.withId', { name: effort.name, id: effort.id }))));
+          const temperatureInput = h('input', {
+            type: 'number', min: 0, max: 2, step: 0.1, inputMode: 'decimal',
+            value: draft.temperature,
+            disabled: busy || readonlyMode,
+            'aria-label': t('field.temperatureAria', { name: role.name }),
+            title: t('field.temperatureHelp'),
+            onChange: (event) => setDraft(role.id, { temperature: event.target.value }),
+            style: compact ? compactControlStyle : controlStyle
+          });
           const fallbackProviderSelect = h('select', {
             value: draft.fallbackProvider,
             disabled: busy || readonlyMode || catalogEmpty,
@@ -2171,7 +2223,7 @@ window.__ModuleLoader__.load({
               const source = copySources.find((entry) => entry.id === event.target.value);
               if (!source) return;
               const from = drafts?.[source.id] ?? normalizeDraft(source);
-              setDraft(role.id, { provider: from.provider, model: from.model, reasoningEffort: from.reasoningEffort, fallbackProvider: from.fallbackProvider, fallbackModel: from.fallbackModel });
+              setDraft(role.id, { provider: from.provider, model: from.model, reasoningEffort: from.reasoningEffort, fallbackProvider: from.fallbackProvider, fallbackModel: from.fallbackModel, temperature: from.temperature });
               setMessages((current) => ({ ...current, [role.id]: { kind: 'ok', key: 'copyRoute.done', params: { name: source.name } } }));
             }
           },
@@ -2179,6 +2231,9 @@ window.__ModuleLoader__.load({
             ...copySources.map((entry) => h('option', { value: entry.id }, entry.name))) : null;
           const noFallbackBadge = !isInherit && !draft.disabled && draft.fallbackProvider === ''
             ? h('span', { title: t('field.fallbackHelp'), style: statusBadgeStyle({ background: '#f59e0b1f' }) }, h('span', { style: dotStyle('#f59e0b') }), t('card.noFallback'))
+            : null;
+          const temperatureBadge = draft.temperature !== ''
+            ? h('span', { title: t('field.temperatureHelp'), style: statusBadgeStyle({ background: '#38bdf81f' }) }, t('card.temperatureTag', { value: draft.temperature }))
             : null;
           const fallbackSameHint = state.fallbackSame
             ? h('span', { role: 'status', style: { fontSize: 11, color: 'var(--dsw-alias-state-warning-primary, #f59e0b)' } }, t('card.fallbackSame'))
@@ -2196,11 +2251,13 @@ window.__ModuleLoader__.load({
               fallbackSameHint,
               tierBadge,
               noFallbackBadge,
+              temperatureBadge,
               sealDot,
               h('span', { style: statusBadgeStyle(tone) }, h('span', { style: dotStyle(tone.dot) }), t(tone.key)),
               providerSelect,
               modelSelect,
               effortSelect,
+              temperatureInput,
               disabledControl,
               undoButton,
               saveButton,
@@ -2226,6 +2283,7 @@ window.__ModuleLoader__.load({
               renderField(t('field.provider'), t('field.providerHelp'), providerSelect),
               renderField(t('field.model'), t('field.modelHelp'), modelSelect),
               renderField(t('field.effort'), t('field.effortHelp'), effortSelect),
+              renderField(t('field.temperature'), t('field.temperatureHelp'), temperatureInput),
               renderField(t('field.fallback'), t('field.fallbackHelp'), h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 } }, fallbackProviderSelect, fallbackModelSelect)),
               fallbackSameHint),
             effortEntry?.status === 'error' ? h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' } }, t('effort.errorLine', { error: effortEntry.error })) : null,
@@ -2346,6 +2404,7 @@ window.__ModuleLoader__.load({
               h('div', {}, h('span', { style: legendTermStyle }, t('legend.provider')), t('legend.providerText')),
               h('div', {}, h('span', { style: legendTermStyle }, t('legend.model')), t('legend.modelText')),
               h('div', {}, h('span', { style: legendTermStyle }, t('legend.effort')), t('legend.effortText')),
+              h('div', {}, h('span', { style: legendTermStyle }, t('legend.temperature')), t('legend.temperatureText')),
               h('div', {}, h('span', { style: legendTermStyle }, t('legend.disabled')), t('legend.disabledText')),
               h('div', {}, h('span', { style: legendTermStyle }, t('legend.inherit')), t('legend.inheritText')),
               h('div', {}, t('legend.subagent')),

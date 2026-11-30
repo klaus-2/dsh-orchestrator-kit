@@ -1,6 +1,6 @@
 # Budget recipes
 
-Three ready-to-adapt routing budgets for the installed role cards. Each recipe pins only the roles named in its YAML; every other role keeps `model: inherit` and follows the chat default. The identifiers below are placeholders in the `example-hub/flash-a` style, and the effort levels (`low`, `medium`, `high`) are illustrative too — replace them with provider, model and effort ids that your live catalog and model metadata actually list. No credentials belong in these files; the panel never stores or displays a key.
+Three ready-to-adapt routing budgets for the installed role cards, plus one sampling-only recipe. Each routing recipe pins only the roles named in its YAML; every other role keeps `model: inherit` and follows the chat default. The identifiers below are placeholders in the `example-hub/flash-a` style, and the effort levels (`low`, `medium`, `high`) are illustrative too — replace them with provider, model and effort ids that your live catalog and model metadata actually list. No credentials belong in these files; the panel never stores or displays a key.
 
 The server validates any pinned route against the live catalog before it writes, and it validates any pinned reasoning effort against the model's own metadata. A route that is not listed is rejected with 409; an unavailable catalog is rejected with 503 and nothing is written.
 
@@ -91,3 +91,21 @@ disabled: false
 Rationale by phase: Discovery, Planning & Execution, and Verification, QA & Docs all use the same pinned route, so results no longer depend on the chat default. Note that a `disabled: false` line is equivalent to omitting the key — the canonical enabled state is no `disabled` key at all. To disable a role, use the batch/phase controls or set `disabled: true`; the server removes the key again when the role is re-enabled.
 
 Source: `client.js:1077-1155` (batch apply to phase), `index.js:274-278` (`disabled` true sets the key, false removes it), `index.js:211` (enabled is the absence of a true flag).
+
+## 4. Temperature only
+
+A temperature changes how random a role's answers are, not where they run. It is therefore independent of the route: a card can keep `model: inherit` and still declare a temperature, and the value survives a route change or a route reset. Use it when a role should stay on the chat default but answer more deterministically — a reviewer reading a diff, for instance.
+
+```yaml
+#diff-reviewer.md — deterministic answers, session default route
+---
+name: diff-reviewer
+description: "[Verification, QA & Docs] Does: Read-only merge-readiness code review of completed diffs via review-loop, checklist, and excellence skills, scoring 1-10 with severity-grouped findings. / Skip: writing fixes, docs-only edits, or diff-less speculation."
+model: inherit
+temperature: 0.3
+---
+```
+
+The accepted range is a finite number from 0 to 2 inclusive; an empty field keeps the provider default. Delete the key, or send `temperature: null` through the API, to clear it again.
+
+Source: `index.js:458-465` (accepted range), `index.js:647-652` (the key survives route changes and is deleted by an explicit null), `index.js:225-247` (the request-time hook that applies it).
